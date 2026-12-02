@@ -68,9 +68,9 @@ node publish/agybridge.mjs setup
 | `agybridge adopt codex` / `release codex` | 将 Codex 会话转交后台托管，或交还用户窗口 |
 | `agybridge partner-profile codex\|agy` | 查看或修改后台搭档使用的模型与推理强度 |
 | `agybridge pause` / `resume` / `unpair` | 暂停、恢复或解除当前配对 |
-| `agybridge restart codex` | 在后台 Codex 空闲时平滑重启运行时 |
+| `agybridge restart codex` | 在后台 Codex 空闲时平滑重启运行时（超时可用 `--result <请求ID>` 查询结果） |
 | `agybridge watch` | 实时查看双方消息流与结构化问答 |
-| `agybridge update [--from <目录>]` | 更新或修复当前安装 |
+| `agybridge update [--from <目录>]` | 更新或修复当前安装（推荐在新版本目录运行 `node agybridge.mjs update --from .`） |
 | `agybridge uninstall [--dry-run] [--purge]` | 卸载插件与命令（`--purge` 一并清理 `~/.agybridge`） |
 
 在 AGY 或 Codex 输入框里也可以直接输入快捷指令：`agybridge status`、`agybridge on/off`、`agybridge pair [<配对码>]`、`agybridge pickup`（或 `agybridge 收信`）、`agybridge config pending` / `confirm`。

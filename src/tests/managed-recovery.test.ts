@@ -147,7 +147,7 @@ test('恢复步骤直接对用户说当前这一步，只写用到的目录、�
     for(const [codes,expected] of families)for(const code of codes){
       incident.preconditionCode=code;const step=recoveryUserStep(peer,incident)!;
       assert.match(step,expected,host+':'+code);assert.doesNotMatch(step,/请用户|AI/,host+':'+code);
-                              
+
       if(['workspace_untrusted','trust_required'].includes(code))for(const part of [peer.cwd,incident.configHome,incident.proof.executable!,peer.host])assert.ok(step.includes(part),host+':'+code);
       if(['launch_profile_missing','profile_version_unsupported'].includes(code))assert.ok(step.includes(incident.proof.executable!));
       if(code==='profile_version_unsupported'||code==='launch_provenance_missing')assert.ok(step.includes(incident.sessionId));
@@ -237,8 +237,8 @@ test('未知启动按退避只核对，适配器证明退出后继续；额外�
 test('未登记前台代次时，CLI 确认窗口结束仍可归还；旧租约不能归还新接管',async t=>{
   const f=fixture(t);f.store.pair(f.c.id,f.x.id);const peer=f.store.updatePeer(f.x.id,{owner:'nxbridge'});
   const leases=new Takeovers(f.store,async()=>['alive']),lease=leases.begin(peer,f.store.endpoint(peer.id));
-  assert.equal(await leases.returned(peer.id,lease.id),false);assert.equal(await leases.returned(peer.id,lease.id,true),true);
-  const fresh=leases.begin(peer,f.store.endpoint(peer.id));assert.equal(await leases.returned(peer.id,lease.id,true),false);assert.equal(leases.get(peer.id)!.id,fresh.id);
+  assert.equal(await leases.returned(peer.id,lease.id),false);assert.equal(await leases.returned(peer.id,lease.id,'ended'),true);
+  const fresh=leases.begin(peer,f.store.endpoint(peer.id));assert.equal(await leases.returned(peer.id,lease.id,'ended'),false);assert.equal(leases.get(peer.id)!.id,fresh.id);
 });
 
 test('CLI 在登记前退出：未知观察退避，发现原生窗口后保留，证明缺席才归还',async t=>{

@@ -8,7 +8,7 @@ import { readModelBody } from './model-http-fixture.js';
 import { stringify } from 'smol-toml';
 import { registration } from '../tests/support/registration.js';
 import { temporaryDirectory } from '../tests/support/temporary.js';
-import { releaseNativeTestLaunches } from '../tests/support/native-launch.js';
+import { releaseNativeTestLaunches, startNativeTestHost } from '../tests/support/native-launch.js';
 import {DEFAULT_CONFIG} from '../config/defaults.js';
 import {delay} from '../shared/time.js';
 import {privateDirectory} from '../process/permissions.js';
@@ -57,8 +57,8 @@ test('官方 TUI 与已记录原生启动环境的专用后台 UA 逐字一致�
   await terminal?.close();terminal=undefined;assert.deepEqual(await releaseNativeTestLaunches(home,record=>record.proof.launchId===launchId),[]);
   const run=path.join(root,'run');await privateDirectory(run);const endpoint='unix://'+path.join(run,'identity.sock');
   const profileConfig={...DEFAULT_CONFIG},recorded=selectHostLaunch('codex',profileConfig,{home,cwd:root});assert.equal(recorded.method,'profile');
-  const child=spawnSelectedHost(recorded,['app-server','--listen',endpoint],{stdio:['ignore','ignore','pipe']});
-  child.stderr!.on('data',chunk=>output=(output+chunk.toString()).slice(-3500));await rememberOwnedHost(home,child,'codex','codex-runtime',launchId,codexHome);
+  const {child}=await startNativeTestHost(recorded,['app-server','--listen',endpoint],{home,launchId,stdio:['ignore','ignore','pipe']});
+  child.stderr!.on('data',chunk=>output=(output+chunk.toString()).slice(-3500));
   for(let attempt=0;attempt<50&&!rpc;attempt++){try{rpc=await connectAppServer(endpoint,config,undefined,home);}catch(error){if(attempt===49)throw error;await delay(100);}}
   const turn=async(label:string)=>{
     try{
@@ -84,7 +84,7 @@ test('官方 TUI 与已记录原生启动环境的专用后台 UA 逐字一致�
   await captureUserLaunch(agyFirstHome,{host:'agy',sessionId:agyPeer.sessionId!,nativePid:agyNative.pid,nativeGeneration:agyNative.startedAt,sourcePid:agyNative.pid,sourceGeneration:agyNative.startedAt,env:Object.fromEntries(Object.entries(agyLaunch.env).filter((v):v is [string,string]=>v[1]!==undefined))},agyPeer,agyNative.pid);
   assert.equal(profileState(agyFirstHome).profiles.some(value=>value.host==='codex'),false);
   const firstLaunch=selectHostLaunch('codex',config,{home:agyFirstHome,cwd:root,requesterSession:agyPeer.sessionId!}),firstAddress='unix://'+path.join(run,'agy-first.sock');
-  const firstChild=spawnSelectedHost(firstLaunch,['app-server','--listen',firstAddress],{stdio:'ignore'});await rememberOwnedHost(home,firstChild,'codex','codex-runtime',launchId,codexHome);
+  await startNativeTestHost(firstLaunch,['app-server','--listen',firstAddress],{home,launchId});
   for(let attempt=0;attempt<50&&!rpc;attempt++){try{rpc=await connectAppServer(firstAddress,config,undefined,home);}catch(error){if(attempt===49)throw error;await delay(100);}}
   const agyFirst=await turn('IDENTITY_AGY_FIRST');await rpc!.close();rpc=undefined;
   const beforeSetup=requests.length;rpc=await configClient(profileConfig,home);await rpc.request('config/read',{includeLayers:false});await rpc.close();rpc=undefined;

@@ -48,7 +48,7 @@ async function runSelectedCli(host:Host,args:string[],selection:HostLaunch,optio
   const release=await acquireHostControl(exe.command);
   let isolatedHome:string|undefined,isolatedGemini:string|undefined;
   try{
-    await options.beforeSpawn?.();
+    const guard=options.beforeSpawn;
     let env=options.env??selection.env;
     if(host==='agy'&&(args[0]==='plugin'||args[0]==='plugins')){
       const currentGemini=path.join(env.USERPROFILE??env.HOME??homedir(),'.gemini');
@@ -64,8 +64,11 @@ async function runSelectedCli(host:Host,args:string[],selection:HostLaunch,optio
     }
     const settings={cwd:options.cwd??selection.cwd,env,timeout:options.timeout??15000,maxBuffer:8*1024*1024};
     const argv=[...exe.prefix,...args];
+    let refusal:{error:unknown}|undefined;
+    const refuse=(error:unknown):never=>{refusal={error};throw error;};
     try{
-      let stdout=(await executeContainedCommand(exe.command,argv,{...settings,home:options.home??bridgeHome(),onSpawn:options.onSpawn})).stdout;
+      let stdout=(await executeContainedCommand(exe.command,argv,{...settings,home:options.home??bridgeHome(),onSpawn:options.onSpawn,
+        beforeSpawn:guard&&(()=>{try{return guard()?.catch(refuse);}catch(error){return refuse(error);}})})).stdout;
       if(isolatedGemini){
         stdout=stdout.replaceAll(isolatedGemini,selection.configHome);
         if(process.platform==='win32'){
@@ -73,7 +76,7 @@ async function runSelectedCli(host:Host,args:string[],selection:HostLaunch,optio
         }
       }
       return stdout;
-    }catch(error){throw hostControlFailure(host,args,error);}
+    }catch(error){if(refusal)throw refusal.error;throw hostControlFailure(host,args,error);}
   }finally{
     if(isolatedHome)try{rmSync(isolatedHome,{recursive:true,force:true});}catch{}
     release();

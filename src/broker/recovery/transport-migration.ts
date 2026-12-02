@@ -25,8 +25,13 @@ export function persistentTransportPath(home:string,file:string,userHome=homedir
   const root=path.resolve(home),short=path.resolve(userHome,'.agb-'+createHash('sha256').update(root).digest('hex').slice(0,12));
   return [path.join(root,'run'),short].some(directory=>{const relative=path.relative(directory,path.resolve(file));return relative!==''&&!relative.startsWith('..'+path.sep)&&relative!=='..'&&!path.isAbsolute(relative);});
 }
-export function ownedTransportPaths(home:string,peer:Peer,endpoint:Endpoint,owners:OwnedProcessRecord[],runtime?:ManagedRuntime,platform=process.platform):string[]{
+interface TransportOwnership {
+  owners:OwnedProcessRecord[];
+  runtime?:ManagedRuntime;
+}
+export function ownedTransportPaths(home:string,peer:Peer,endpoint:Endpoint,readOwnership:()=>TransportOwnership,platform=process.platform):string[]{
   if(platform==='win32'||peer.owner!=='nxbridge')return[];
+  const {owners,runtime}=readOwnership();
   const paths:string[]=[];
   for(const record of owners){
     const sameNative=record.native?.pid===endpoint.pid&&record.native?.startedAt===endpoint.procStart;

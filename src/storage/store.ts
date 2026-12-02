@@ -45,6 +45,7 @@ export class Store {
   onRotation?: (rotation: ContextRotation) => void;
   onContextEnd?: (peerId:string) => void;
   onCooperationChange?: (peerIds:string[]) => void;
+  onPeerReady?: (peer:Peer) => void;
   onDeliveryObserved?: (message:Message) => void;
   onPairChange?: (agyPeerId:string, paired:boolean) => void;
   constructor(filename: string) {
@@ -86,9 +87,9 @@ export class Store {
                                     
     if(cooperationIds?.length)this.onCooperationChange?.([...new Set(cooperationIds)]);
   }
-  restartResult(requestId:string):{response?:unknown;error?:{code:string;message:string;uncertain?:boolean}}|undefined{
-    const row=statement(this.db,"SELECT data FROM events WHERE type='codex.restart.result' AND json_extract(data,'$.requestId')=? ORDER BY seq DESC LIMIT 1").get(requestId);
-    return row?JSON.parse(row.data as string):undefined;
+  restartRequest(requestId:string):{type:string;response?:unknown;error?:{code:string;message:string;uncertain?:boolean}}|undefined{
+    const row=statement(this.db,"SELECT type,data FROM events WHERE type IN ('codex.restart.requested','codex.restart.result') AND json_valid(data) AND json_extract(data,'$.requestId')=? ORDER BY seq DESC LIMIT 1").get(requestId);
+    return row?{...JSON.parse(row.data as string),type:row.type}:undefined;
   }
   events(after = 0, limit = 100): Row[] { return statement(this.db,'SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?').all(after,limit).flatMap(row=>{const data=this.decode('event',String(row.seq),String(row.data));return data===undefined?[]:[{...row,data}];}); }
   setting<T>(key: string): T | undefined { const r=statement(this.db,'SELECT value FROM settings WHERE key=?').get(key);if(!r)return;try{return JSON.parse(r.value as string) as T;}catch{throw new BridgeError('record_invalid','状态记录无法解析：'+key);} }
@@ -141,7 +142,11 @@ export class Store {
                                                
     peer.stateSince=previous?.state===peer.state&&previous.sessionId===peer.sessionId?previous.stateSince??Date.now():Date.now();
     statement(this.db,'INSERT INTO peers(id,host,session_id,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET host=excluded.host,session_id=excluded.session_id,data=excluded.data').run(peer.id,peer.host,peer.sessionId,JSON.stringify(peer));
-    if(previous&&(previous.state!==peer.state||previous.sessionId!==peer.sessionId||previous.enabled!==peer.enabled))this.onCooperationChange?.([peer.id]);return peer;
+    if(previous&&(previous.state!==peer.state||previous.sessionId!==peer.sessionId||previous.enabled!==peer.enabled)){
+      this.onCooperationChange?.([peer.id]);
+      if(peer.state==='ready'&&(previous.state!=='ready'||previous.sessionId!==peer.sessionId))this.onPeerReady?.(peer);
+    }
+    return peer;
   }
   updatePeer(id: string, patch: Partial<Peer>): Peer { const previous=this.peer(id),peer=this.savePeer({...previous,...patch,id,updatedAt:Date.now()});if(peer.state!==previous.state)this.event('peer.state',{peerId:id,state:peer.state});return peer; }
 
@@ -466,6 +471,7 @@ export class Store {
   }
   pending(peerId?: string): Message[] {return statement(this.db,'SELECT '+joinedMessageFields+" FROM messages m JOIN pairs p ON p.id=m.pair_id AND p.archived=0 AND p.paused=0 WHERE m.state='accepted'"+(peerId?' AND m.recipient=?':'')+' ORDER BY m.rowid').all(...(peerId?[peerId]:[])).map(messageFrom);}
   pendingFacts(peerId?:string):PendingMessageFacts[]{return statement(this.db,"SELECT m.id,m.pair_id,m.recipient,m.attempts FROM messages m JOIN pairs p ON p.id=m.pair_id AND p.archived=0 AND p.paused=0 WHERE m.state='accepted'"+(peerId?' AND m.recipient=?':'')+' ORDER BY m.rowid').all(...(peerId?[peerId]:[])).map(row=>({id:row.id as string,pairId:row.pair_id as string,to:row.recipient as string,attempts:row.attempts as number}));}
+  pendingRecipients():string[]{return statement(this.db,"SELECT DISTINCT m.recipient FROM messages m JOIN pairs p ON p.id=m.pair_id AND p.archived=0 AND p.paused=0 WHERE m.state='accepted'").all().map(row=>row.recipient as string);}
   firstPendingId(peerId:string):string|undefined{return statement(this.db,"SELECT m.id FROM messages m JOIN pairs p ON p.id=m.pair_id AND p.archived=0 AND p.paused=0 WHERE m.state='accepted' AND m.recipient=? ORDER BY m.rowid LIMIT 1").get(peerId)?.id as string|undefined;}
                                         
   pendingMessage(facts:PendingMessageFacts):Message|undefined{const row=statement(this.db,'SELECT '+joinedMessageFields+" FROM messages m JOIN pairs p ON p.id=m.pair_id AND p.archived=0 AND p.paused=0 WHERE m.state='accepted' AND m.id=? AND m.pair_id=? AND m.recipient=? AND m.attempts=?").get(facts.id,facts.pairId,facts.to,facts.attempts);return row?messageFrom(row):undefined;}

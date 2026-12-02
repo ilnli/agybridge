@@ -32,7 +32,7 @@ import { activeRuntime, fileHashes, pluginFileHashes, ownsRuntime, pointerDetail
 import { managedMarker } from './installation.js';
 import { platformCompatibility, versionCompatibility, requireCodexVersion } from './compatibility.js';
 import { hostControlFailure } from '../hosts/host-control.js';
-import { commitActivation, commitCache, recoverSetup } from './setup-journal.js';
+import { commitActivation, commitCache, recoverSetup, repairCodexCache } from './setup-journal.js';
 import { pruneRetainedCodexCaches, recoverRetainedCaches, withRetainedCodexCaches } from './plugin-cache-retention.js';
 import { atomicWriteFile } from '../storage/atomic-file.js';
 import { verifyBackgroundContext } from '../hosts/background-preflight.js';
@@ -88,6 +88,42 @@ const object=(value:unknown):Record<string,any>=>typeof value==='object'&&value!
 const feature=(value:unknown):Record<string,any>=>typeof value==='boolean'?{enabled:value}:object(value);
 const append=(value:unknown,name:string):string[]=>[...new Set([...(Array.isArray(value)?value.filter(v=>typeof v==='string'):[]),name])];
 const equal=(a:unknown,b:unknown)=>a!==undefined&&isDeepStrictEqual(JSON.parse(JSON.stringify(a)),b);
+const codexPayload=(root:string)=>path.join(root,'.agybridge-payload','codex');
+const codexManifest=(directory:string)=>path.join(directory,'.codex-plugin','plugin.json');
+
+async function codexPublicationVersion(home:string,configHome:string,plugins:any[],source?:{directory:string;repaired:Set<string>;checkpoint?:(step:string)=>void}):Promise<string|undefined>{
+  let records=plugins.filter(value=>value.installed!==false);
+  if(!records.length){
+    const file=path.join(configHome,'config.toml'),configured=existsSync(file)?(parse(readFileSync(file,'utf8')) as Record<string,any>).plugins?.[`agybridge@${MARKETPLACE}`]:undefined;
+    const stateFile=path.join(home,'setup-state.json'),state=existsSync(stateFile)?readJson<SetupState>(stateFile):undefined;
+    if(configured!==undefined&&state?.codexInstalled===true){
+      const published=codexManifest(path.join(home,'marketplace','plugins','codex'));
+      const version=existsSync(published)?readJson<{version?:string}>(published).version??'local':undefined;
+      if(version!==undefined)records=[{version,installed:true}];
+    }
+  }
+  if(!records.length)return;
+  const root=path.join(configHome,'plugins','cache',MARKETPLACE,'agybridge'),active=new Set<string>();
+  for(const record of records){
+    const directory=typeof record.installPath==='string'?path.resolve(record.installPath):typeof record.version==='string'?path.resolve(root,record.version):undefined;
+    if(!directory||!sameDirectory(path.dirname(directory),root)||typeof record.version==='string'&&record.version!==path.basename(directory))throw new BridgeError('installed_cache_missing',`原生 agybridge 清单中的版本和路径不属于 ${configHome} 的同一个缓存目录；未发布新版插件源。请确认 Codex 命令与配置目录配套后重试。`);
+    if(await repairCodexCache(home,configHome,directory,source?.directory,source?.checkpoint))source?.repaired.add(directory);
+    active.add(path.basename(directory));
+  }
+  if(active.size!==1)throw new BridgeError('launch_home_unknown','原生清单报告了多个 agybridge 活动缓存版本，未发布新版插件源；请确认 Codex 命令使用的唯一配置目录后重新运行 update。');
+  return[...active][0]!;
+}
+
+function codexManifestBytes(content:Buffer,version:string):Buffer{
+  const manifest=JSON.parse(content.toString('utf8'));
+  return manifest.version===version?content:Buffer.from(JSON.stringify({...manifest,version},null,2)+'\n');
+}
+
+function publishCodexVersion(root:string,version:string):void{
+  const manifest=codexManifest(path.join(root,'plugins','codex')),content=codexManifestBytes(readFileSync(codexManifest(codexPayload(root))),version);
+  if(readFileSync(manifest).equals(content))return;
+  atomicWriteFile(manifest,content);
+}
 
 export function namespaceChanges(config:Record<string,any>):ConfigChange[]{
   const features=object(config.features),names=feature(features.non_prefixed_mcp_tool_names),code=feature(features.code_mode);
@@ -101,14 +137,20 @@ function quoteCommandArg(value:string):string{
   return `"${value.replaceAll('"','\\"')}"`;
 }
 
-export async function preparePlugins(home=bridgeHome(),options:{packageRoot?:string;launcher?:string}={}):Promise<string>{
+export async function preparePlugins(home=bridgeHome(),options:{packageRoot?:string;launcher?:string;codexVersion?:(payload:string)=>Promise<string>}={}):Promise<string>{
   await ensureHome(home,true);
   if(process.platform==='win32'&&existsSync(processRegistryRoot())){
     await privateDirectory(processRegistryRoot(),true);
     const ownRegistry=processRegistryDirectory(home);if(existsSync(ownRegistry))await privateDirectory(ownRegistry,true,true);
   }
   const root=path.join(home,'marketplace');
-  const stateFile=path.join(home,'setup-state.json');assertMarketplace(home,existsSync(stateFile)?readJson<SetupState>(stateFile):undefined);
+  const stateFile=path.join(home,'setup-state.json'),state=existsSync(stateFile)?readJson<SetupState>(stateFile):undefined;assertMarketplace(home,state);
+  let codexVersion:string|undefined;
+  if(!options.codexVersion){
+    const manifest=codexManifest(path.join(root,'plugins','codex'));
+    if(existsSync(manifest))codexVersion=readJson<{version?:string|null}>(manifest).version??'local';
+    if((state?.codexInstalled||existsSync(manifest))&&(typeof codexVersion!=='string'||!codexVersion))throw new BridgeError('installed_cache_missing','无法核验已发布的 Codex 插件版本，未准备新版插件源；请运行 agybridge update，通过原生清单恢复。');
+  }
   mkdirSync(root,{recursive:true});markMarketplace(root,home);
   for(const host of['agy','codex'] as const){
     const target=path.join(root,'plugins',host);
@@ -135,13 +177,18 @@ export async function preparePlugins(home=bridgeHome(),options:{packageRoot?:str
         files.set('hooks.json',json(hooks));
       }
     }
-    const previous=existsSync(target)?fileHashes(target):{};
-    for(const [file,content] of files){
-      const destination=path.join(target,file);
-      if(existsSync(destination)&&readFileSync(destination).equals(content))continue;
-      mkdirSync(path.dirname(destination),{recursive:true});atomicWriteFile(destination,content);
+    const targets=host==='codex'?[codexPayload(root),target]:[target];
+    for(const directory of targets){
+      if(host==='codex'&&directory===target&&options.codexVersion)codexVersion=await options.codexVersion(codexPayload(root));
+      const previous=existsSync(directory)?fileHashes(directory):{};
+      for(const [file,content] of files){
+        const published=host==='codex'&&directory===target&&file==='.codex-plugin/plugin.json'&&codexVersion!==undefined?codexManifestBytes(content,codexVersion):content;
+        const destination=path.join(directory,file);
+        if(existsSync(destination)&&readFileSync(destination).equals(published))continue;
+        mkdirSync(path.dirname(destination),{recursive:true});atomicWriteFile(destination,published);
+      }
+      for(const file of Object.keys(previous))if(!files.has(file))unlinkSync(path.join(directory,file));
     }
-    for(const file of Object.keys(previous))if(!files.has(file))unlinkSync(path.join(target,file));
   }
   mkdirSync(path.join(root,'.agents','plugins'),{recursive:true});
   atomicJson(path.join(root,'.agents','plugins','marketplace.json'),{name:MARKETPLACE,plugins:[{name:'agybridge',source:{source:'local',path:'./plugins/codex'},policy:{installation:'AVAILABLE',authentication:'ON_INSTALL'},category:'Productivity'}]});
@@ -264,6 +311,8 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
   if(direct&&requirements?.featureRequirements?.non_prefixed_mcp_tool_names===false)throw new BridgeError('namespace_policy_conflict','Codex 管理策略禁止 agybridge 需要的命名空间设置，未执行安装；agybridge 不会改动该策略，如需安装请联系策略管理员。');
   const source=pending?{directory:pending.runtimeDirectory,repair:false}:publishSource(home,options.from);
   for(const host of ['codex','agy'] as const){const cache=state.cacheDirectories?.find(value=>value.host===host),oldHome=state.hostHomes?.[host]??(cache?cacheHostHome(cache.directory,host):undefined),nextHome=host==='codex'?services.codexDirectory:services.agyDirectory;if(oldHome&&state[host==='codex'?'codexInstalled':'agyInstalled']&&!sameDirectory(oldHome,nextHome))throw new BridgeError('launch_home_changed',`${host} 的配置目录和安装时不同。为避免改乱另一套配置，请先执行 uninstall 卸载原安装，再对新目录执行 setup。`);}
+  const codexInitiallyInstalled=inventories.find(value=>value.host==='codex')!.installed;
+  await codexPublicationVersion(home,services.codexDirectory,inventories.find(value=>value.host==='codex')!.plugins);
   const launches=Object.fromEntries((['codex','agy'] as const).map(host=>{
     const configHome=host==='codex'?services.codexDirectory:services.agyDirectory,version=inventories.find(value=>value.host===host)!.version;
     if(input.run)return[host,{method:'injected-test-services',configHome,versionProbe:version}];
@@ -305,7 +354,12 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
   state.pendingSetup={runtimeDirectory:candidate.directory,buildId:candidate.buildId,source:candidate.source,binDirectory:shim.directory,commands:options.commands,hostHomes:state.hostHomes,requestedHomes:options.hostHomes};
   atomicJson(statePath,state);services.checkpoint?.('plan');
   if(options.commands||options.hostHomes)writeConfiguration(home,(['codex','agy'] as const).flatMap(host=>[...(options.commands?.[host]!==undefined?[{key:`hosts.${host}.command`,value:options.commands[host]??undefined}]:[]),...(options.hostHomes?.[host]?[{key:`hosts.${host}.home`,value:path.resolve(options.hostHomes[host]!)}]:[])]),'setup');
-  await preparePlugins(home,{packageRoot:candidate.directory,launcher});state.disabled=false;state.marketplace=root;atomicJson(statePath,state);
+  const repairedCodexCaches=new Set<string>();
+  await preparePlugins(home,{packageRoot:candidate.directory,launcher,codexVersion:async payload=>{
+    const inventory=inventories.find(value=>value.host==='codex')!;
+    inventory.plugins=items(await services.run('codex',pluginInventoryArgs('codex'))).filter(value=>ownedPlugin('codex',value));inventory.installed=pluginPresent('codex',inventory.plugins);
+    return await codexPublicationVersion(home,services.codexDirectory,inventory.plugins,{directory:payload,repaired:repairedCodexCaches,checkpoint:services.checkpoint})??readJson<{version:string}>(codexManifest(payload)).version;
+  }});state.disabled=false;state.marketplace=root;atomicJson(statePath,state);
   services.checkpoint?.('prepared');
   const notes:string[]=[...recoveryNotes,...runtimeNotes,...(source.repair?['原来的安装来源已经不在了，这次用私有目录里已安装的版本做修复；要升级，请用 --from 指定新的 publish 目录。']:[])],updates:unknown[]=[],reloadRequired={agy:false,codex:false};
   if(repairedToken)notes.push('已重新生成损坏的本地 IPC 令牌。');
@@ -338,29 +392,46 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
       atomicJson(statePath,state);services.checkpoint?.('cache-state:agy');
       continue;
     }
+    inventory.plugins=items(await services.run('codex',pluginInventoryArgs('codex'))).filter(value=>ownedPlugin('codex',value));inventory.installed=pluginPresent('codex',inventory.plugins);
     const beforeHomes=[services.codexDirectory,...inventory.plugins.filter(value=>typeof value.installPath==='string').map(value=>path.resolve(value.installPath,'../../../../..'))];
     const beforeDirectories=[...new Set(beforeHomes.flatMap(directory=>installedCacheDirectories(directory,'codex')))].filter(directory=>inventory.plugins.some(value=>value.installed!==false&&(typeof value.installPath==='string'?sameDirectory(value.installPath,directory):path.basename(directory)===value.version)));
-    const preparedFiles=pluginFileHashes(path.join(root,'plugins','codex'),'codex');
+    const payload=codexPayload(root),preparedFiles=pluginFileHashes(payload,'codex');
     reloadRequired.codex=entryChanged(['mcp-entry.mjs'])||!beforeDirectories.length||beforeDirectories.some(directory=>!isDeepStrictEqual(pluginFileHashes(directory,'codex'),preparedFiles));
-    const targetVersion=readJson<{version:string}>(path.join(root,'plugins','codex','.codex-plugin','plugin.json')).version;
+    const targetVersion=readJson<{version:string}>(codexManifest(payload)).version;
     const retainedCaches=[...recoveredCaches],installCodex=async()=>{
       const homes=[services.codexDirectory,...inventory.plugins.filter(value=>typeof value.installPath==='string').map(value=>path.resolve(value.installPath,'../../../../..'))];
-      const result=await withRetainedCodexCaches(home,homes,targetVersion,()=>services.run('codex',['plugin','add',`agybridge@${MARKETPLACE}`,'--json']));
+      const previousVersion=readJson<{version:string}>(codexManifest(path.join(root,'plugins','codex'))).version;
+      const result=await withRetainedCodexCaches(home,homes,targetVersion,async()=>{
+        const noHosts=await services.nativeProcesses().then(value=>value.length===0,()=>false);
+        const latest=items(await services.run('codex',pluginInventoryArgs('codex'))).filter(value=>ownedPlugin('codex',value)).filter(value=>value.installed!==false);
+        if(codexInitiallyInstalled&&!latest.length)return false;
+        if(latest.length&&(!noHosts||latest.some(value=>value.enabled!==true)||latest.every(value=>value.version===targetVersion)))return false;
+        publishCodexVersion(root,targetVersion);
+        await services.run('codex',['plugin','add',`agybridge@${MARKETPLACE}`,'--json']);return true;
+      }).catch(async error=>{
+        try{
+          const installed=items(await services.run('codex',pluginInventoryArgs('codex'))).filter(value=>ownedPlugin('codex',value));
+          publishCodexVersion(root,await codexPublicationVersion(home,services.codexDirectory,installed,{directory:payload,repaired:repairedCodexCaches,checkpoint:services.checkpoint})??previousVersion);
+        }catch(verification){throw new BridgeError('plugin_registration_unverified',`Codex 登记未完成，且无法核验活动缓存版本；安装与恢复记录均已保留，请重新运行 agybridge update。登记错误：${describeError(error)}；核验错误：${describeError(verification)}`);}
+        throw error;
+      });
       retainedCaches.push(...result.restored);
+      if(!result.value){notes.push('Codex 的原生版本、启用状态或运行进程在核验期间改变，本次只同步文件；保留当前启用状态和正在使用的缓存路径。');return false;}
       if(result.restored.length)notes.push('已恢复旧版 Codex 插件缓存的原字节，升级前开始的轮次可继续使用；官方 add 执行期间仍有短暂路径切换窗口，下一轮任务会自动选择新版。');
       if(result.unretained.length)notes.push('local、同版本或更高版本的 Codex 缓存不能在原路径并存，否则会遮住目标版本；这些路径沿用官方替换行为，下一轮任务刷新。');
+      return true;
     };
     if(!inventory.marketplace){await services.run('codex',['plugin','marketplace','add',root,'--json']);}
     state.codexMarketplace=true;atomicJson(statePath,state);
     services.checkpoint?.('market:codex');
     let mode='official-install';
-    if(!inventory.installed){await installCodex();}
+    if(!inventory.installed){if(!await installCodex())mode='file-sync-fallback';}
     else{
       const records=inventory.plugins.filter(value=>value.installed!==false),versionChanged=records.some(value=>value.version!==targetVersion);
       let noKnownHosts=false,hostsUnknown=false;
       if(versionChanged&&records.every(value=>value.enabled===true))try{noKnownHosts=(await services.nativeProcesses()).length===0;}catch{hostsUnknown=true;}
       if(versionChanged&&records.every(value=>value.enabled===true)&&noKnownHosts){
-        await installCodex();mode='official-update';
+        mode=await installCodex()?'official-update':'file-sync-fallback';
       }else{
         mode='file-sync-fallback';
         if(versionChanged)notes.push(records.every(value=>value.enabled===true)?(hostsUnknown?'无法核验本次安装已登记的 Codex 进程，只同步了插件文件；原生清单版本可能仍显示旧版，不影响使用，之后这些进程退出时再执行一次 agybridge update 即可刷新。':'本次安装已登记的 Codex 进程仍在运行，为不打断它只同步了插件文件；原生清单版本可能仍显示旧版，不影响使用，之后这些进程退出时再执行一次 agybridge update 即可刷新。'):'Codex 插件保持原有禁用或未确认的启用状态，只同步文件；原生清单版本可能仍显示旧版，启用后重新运行 update 可刷新。');
@@ -368,6 +439,7 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
     }
     const installed=items(await services.run('codex',pluginInventoryArgs('codex'))).filter(value=>ownedPlugin('codex',value));
     if(!pluginPresent('codex',installed))throw new BridgeError('plugin_registration_missing','codex 未报告 agybridge 安装成功，保留安装记录以便修复。');
+    publishCodexVersion(root,(await codexPublicationVersion(home,services.codexDirectory,installed,{directory:payload,repaired:repairedCodexCaches,checkpoint:services.checkpoint}))!);reloadRequired.codex||=repairedCodexCaches.size>0;
     const homes=[services.codexDirectory,...installed.filter(value=>typeof value.installPath==='string').map(value=>path.resolve(value.installPath,'../../../../..'))];
     let directories=[...new Set(homes.flatMap(directory=>installedCacheDirectories(directory,'codex')))];
     if(!directories.length)throw new BridgeError('installed_cache_missing','codex 没有可核验的 agybridge 插件缓存；安装记录保留，可重新执行 setup 修复。');
@@ -375,7 +447,7 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
     if(!activeDirectories.length)throw new BridgeError('installed_cache_missing','codex 没有可核验的活动插件缓存，保留旧目录以便修复。');
     const pruned=await pruneRetainedCodexCaches(home,directories,activeDirectories,retainedCaches,services.nativeProcesses);notes.push(...pruned.notes);directories=directories.filter(directory=>!pruned.removed.includes(directory));
     for(const directory of activeDirectories){
-      await commitCache(home,'codex',path.resolve(directory,'../../../../..'),path.join(root,'plugins','codex'),directory,services.checkpoint);
+      await commitCache(home,'codex',path.resolve(directory,'../../../../..'),payload,directory,services.checkpoint);
     }
     if(mode==='file-sync-fallback')notes.push('codex 使用自有缓存文件同步；未卸载再安装，保留已有启用状态，不修改 hooks 信任记录。');
     const observedAt=new Date().toISOString(),cacheInventory=activeDirectories.map(directory=>({host:'codex' as const,directory,nativeVersion:installed.find(value=>typeof value.installPath==='string'?sameDirectory(value.installPath,directory):path.basename(directory)===value.version)?.version??null,observedAt}));
@@ -384,6 +456,7 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
     atomicJson(statePath,state);
     services.checkpoint?.('cache-state:codex');
   }
+  if(repairedCodexCaches.size)notes.push('已补齐并修复本次安装可核验的 Codex 插件缓存：'+[...repairedCodexCaches].join('、')+'。已打开的 Codex 会话请按下方步骤重新加载。');
   let hookTrustRequired:boolean|undefined;
   const hookClient=await services.control(installationConfig).catch(()=>undefined);
   if(hookClient)try{

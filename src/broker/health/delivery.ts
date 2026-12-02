@@ -29,11 +29,23 @@ export class DeliveryHealth {
         }
         return;
       }
-      value.notices=value.notices.filter(n=>n.state==='pending'||n.state==='sending'||waitingIdle(n)&&n.kind!==notice.kind);value.notices.push(notice);this.storage.setSetting(key,value);
+      value.notices=value.notices.filter(n=>n.retainUntilReconciled||n.state==='pending'||n.state==='sending'||waitingIdle(n)&&n.kind!==notice.kind);value.notices.push(notice);this.storage.setSetting(key,value);
     });
   }
   cancel(pairId:string,recipientId:string,id:string):void{
     this.storage.transaction(()=>{const key=deliveryHealthKey(pairId,recipientId),value=this.storage.setting<DeliveryIncident>(key),notice=value?.notices.find(n=>n.id===id&&!n.admitted&&(n.state==='pending'||n.state==='sending'));if(notice){notice.state='denied';notice.error='condition resolved before delivery';this.storage.setSetting(key,value);}});
+  }
+  reconcileNotice(pairId:string,recipientId:string,id:string):boolean{
+    return this.storage.transaction(()=>{
+      const key=deliveryHealthKey(pairId,recipientId),value=this.storage.setting<DeliveryIncident>(key),notice=value?.notices.find(n=>n.id===id);
+      if(!value||!notice)return false;
+      delete notice.retainUntilReconciled;
+      if(!notice.admitted&&(notice.state==='pending'||notice.state==='sending')){
+        notice.state='denied';notice.error='condition resolved before delivery';
+      }
+      this.storage.setSetting(key,value);
+      return notice.admitted===true;
+    });
   }
   cancelSource(pairId:string,recipientId:string,source:string):void{
     this.storage.transaction(()=>{
@@ -139,7 +151,7 @@ export class DeliveryHealth {
       const signature=JSON.stringify(messages.map(({id,state})=>[id,state]).sort((a,b)=>a[0]!.localeCompare(b[0]!)));
       if(value.restartSignature===signature)return;
       value.restartSignature=signature;const id=randomUUID();
-      value.notices=value.notices.filter(n=>n.kind!=='bridge_restart'&&(n.state==='pending'||n.state==='sending'||waitingIdle(n)));
+      value.notices=value.notices.filter(n=>n.retainUntilReconciled||n.kind!=='bridge_restart'&&(n.state==='pending'||n.state==='sending'||waitingIdle(n)));
       value.notices.push({id,state:'pending',kind:'bridge_restart',message:`agybridge runtime monitor (not partner reply or user msg): bridge restarted; undelivered msgs rechecked. pending: ${countsText(counts)}${recoveredSending?'; '+recoveredSending+' interrupted sends now unknown':''}. only safely unsent msgs retry; unknown msgs never auto-replayed; nothing resent`});
       this.storage.setSetting(key,value);this.storage.event('health.delivery.restart',{pairId:pair.id,senderId:sender.id,noticeId:id,counts,recoveredSending});
     });
@@ -162,7 +174,17 @@ export class DeliveryHealth {
       if(pending.length)this.storage.setSetting(key,value);return this.groups(pending,senderId);
     });
   }
-  get(pairId:string,senderId:string,id:string):RuntimeNotice|undefined{const notice=this.storage.setting<DeliveryIncident>(deliveryHealthKey(pairId,senderId))?.notices.find(n=>n.id===id&&(n.state==='pending'||n.state==='sending')&&!n.admitted);return notice?{...notice,tier:noticeTier(notice),wake:this.policy.canWake(senderId,notice)}:undefined;}
+  private recordedNotice(pairId:string,recipient:string,id:string):RuntimeNotice|undefined{
+    return this.storage.setting<DeliveryIncident>(deliveryHealthKey(pairId,recipient))?.notices.find(notice=>notice.id===id);
+  }
+  noticeState(pairId:string,recipient:string,id:string):RuntimeNotice['state']|undefined{
+    return this.recordedNotice(pairId,recipient,id)?.state;
+  }
+  get(pairId:string,senderId:string,id:string):RuntimeNotice|undefined{
+    const notice=this.recordedNotice(pairId,senderId,id);
+    if(notice&&!notice.admitted&&(notice.state==='pending'||notice.state==='sending'))
+      return {...notice,tier:noticeTier(notice),wake:this.policy.canWake(senderId,notice)};
+  }
   recordedCanWake(pairId:string,recipient:string,id:string):boolean{return this.storage.setting<DeliveryIncident>(deliveryHealthKey(pairId,recipient))?.notices.some(n=>(n.id===id||n.batchId===id)&&(n.admitted?noticeCanWake(n,recipient):this.policy.canWake(recipient,n)))===true;}
   eligible(pairId:string,recipient:string,id:string):boolean{const notice=this.get(pairId,recipient,id);return !!notice&&this.policy.eligible(recipient,notice);}
   retryHold(pairId:string,recipient:string,id:string):'notice_retry_held'|undefined{const notice=this.get(pairId,recipient,id);return notice?this.policy.retryHold(recipient,notice):undefined;}

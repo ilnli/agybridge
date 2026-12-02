@@ -47,7 +47,7 @@ Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `upda
 - **接回历史后台搭档**：解除配对或换绑后，只要原后台会话的本地历史文件仍可核验存在且未被占用，就可通过搭档选择或 `agybridge pair --restore <原配对ID>` 接回原会话与上下文。
 - **Codex 会话在窗口与后台间转移**：
   - `agybridge adopt codex`：将用户关闭窗口后的原 Codex 会话转由后台专用 App Server 接着运行（保留会话 ID、配对与沙箱/审批类别）。
-  - `agybridge open codex`：在交互终端临时以前台 TUI 接入后台 Codex（例如处理原生审批），退出后自动归还后台。
+  - `agybridge open codex`：在交互终端临时以前台 TUI 接入后台 Codex（例如处理原生审批），退出后自动归还后台；若接手窗口内修改了审批方式、审批人或沙箱权限，关窗后会通知配对的 AGY 在正常回复中询问用户保留或改回（未回答按保留处理，不暂停协作；改回在后台空闲时执行，结果未核对清前暂缓投递）。
   - `agybridge release codex`：停止后台托管进程并将会话长期交还用户自行打开。
 - **shell wrapper（可选）**：基础 `setup` 不修改任何 shell profile；如需直接敲 `codex resume <ID>` 时自动识别已在后台托管的会话，可显式运行 `agybridge install-wrapper --file <profile> [--shell powershell|bash|zsh]`，随时可通过 `agybridge remove-wrapper` 或 `uninstall` 无损移除。
 
@@ -76,7 +76,7 @@ Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `upda
 - **轮次健康与在途工具核验**：协调器持续跟踪双端轮次状态，并结合 Codex 原生 rollout 尾部核查仍在执行的函数/内置工具调用（含 `sleep`、`function_call`、`custom_tool_call`），确认处于工具等待（`waitingTool`）时不误报停滞；若轮次无进展超过阈值或遇到供应商重试（`networkRetrying`）/ 阻断，如实生成只读 `runtime monitor` 事实通知，绝不擅自杀死进程或重发任务。
 - **显式轮次恢复（`recover codex`）与冷重启（`restart codex`）**：
   - `agybridge recover codex --dry-run` / `--turn <turn ID>`：由用户在外部交互终端确认后中断卡住的后台轮次或让失败停下的轮次检查进度后继续。
-  - `agybridge restart codex`：在后台 Codex 空闲且无在途投递时，按原会话 ID 平滑重启专用 App Server 以加载新版插件、规则或配置。
+  - `agybridge restart codex`：在后台 Codex 空闲且无在途投递时，按原会话 ID 平滑重启专用 App Server 以加载新版插件、规则或配置；命令开始即输出请求 ID 并最多等待 3 分钟，未结束或无法确认时给出 `agybridge restart codex --result <请求ID>` 只读查询结果，不重复重启。
 - **结构化搭档问答（`ask` / `answer_question`）**：处理搭档委派的任务遇到歧义时，通过 `ask` 向搭档提问（默认 10 分钟超时），避免后台无人值守会话卡在原生交互提问；需最终用户拍板时可提交 `action: "needs_user"` 交由前台窗口向用户确认。
 - **按成员启用/关闭（`on` / `off`）**：关闭期间（`enabled = false`）持久写入 `member-control.json`，协调器、MCP 与 hooks 对该成员停止一切投递、唤醒与自动恢复；关闭可由用户指令或授权的 `set_enabled` 触发，**重新开启（`on`）只接受人工在输入框或独立交互终端亲手执行**。
 - **协调器断线自愈提醒（`broker_outage`）**：协调器连续不可达时，由用户窗口原子认领一次诊断提醒（`agybridge doctor` / `agybridge bootstrap`），无界面后台会话不参与认领，同一目录带冷却上限防止循环唤醒。

@@ -58,8 +58,10 @@ agy plugin validate plugins/agy --strict
 3. **双端插件安装与同步**：
    - 在 `~/.agybridge/marketplace/` 生成注入了本机 Node 与桥接路径的 `plugins/agy` 和 `plugins/codex`，并将 `docs/collaboration.md` 同步为技能参考文档。
    - **AGY 侧**：首次通过 `agy plugin install` 安装到 `~/.gemini/config/plugins/agybridge/`；后续更新优先文件级同步或重装，保留启用状态。
-   - **Codex 侧**：通过 `agybridge-local` 本地市场安装 `agybridge@agybridge-local`，并通过 Codex 官方配置接口写入限定在 `agy` 命名空间的直接工具配置（不改动模型、沙箱、审批或 hooks 信任记录）。
+   - **Codex 侧**：通过 `agybridge-local` 本地市场安装 `agybridge@agybridge-local`，并在私有载荷目录 `.agybridge-payload/codex` 与活动缓存间原地校验/补齐文件（支持按当前活动缓存版本发布清单、保留禁用状态与用户配置），再通过 Codex 官方配置接口写入限定在 `agy` 命名空间的直接工具配置（不改动模型、沙箱、审批或 hooks 信任记录）。
+   - 推荐由新版本自己的安装程序执行更新（`node <新 publish 目录>/agybridge.mjs update --from <新 publish 目录>`）；直接运行 `agybridge update` 使用的是当前已安装版本的安装程序，新版本对更新流程本身的修正要到下一次更新才生效。
 4. **零停机交接或平滑重启协调器**：新旧版本均支持交接协议（`publish/broker-custody-v1`）时，新协调器通过受保护的本机交接通道继承后台 Codex 物理订阅与挂起中的搭档问答等待（`question.wait`），正在执行的轮次不中断、问题超时时钟保持不变；旧版本不支持交接时则等待活动问答结束后平滑切换。
+5. **接手窗口权限改动追踪**：打开前捕获原权限、关窗后比对、以及保留/改回状态机归 `src/broker/recovery/takeover-permission.ts`（Codex 侧证据在 `src/hosts/codex/codex-takeover-permission.ts`，文案在 `takeover-permission-copy.ts`）。未回答按保留处理，不阻塞投递、重启或更新；仅在改回已提交且结果未核对清时暂缓投递。
 
 ### 更新后重新加载
 

@@ -1,8 +1,9 @@
 import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { cpSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { stringify } from 'smol-toml';
 import {PACKAGE_ROOT} from '../shared/package-location.js';
 import {bridgeHome} from '../shared/local-paths.js';
 import {loadConfig} from '../config/load.js';
@@ -11,6 +12,7 @@ import {resolveCli} from '../process/host-command.js';
 import { CONFIG_FIELDS, configValue } from '../config/config-schema.js';
 import { writeConfiguration } from '../config/configuration.js';
 import { ownsFile } from '../install/installation.js';
+import { fileHashes } from '../install/runtime-install.js';
 import { liveProcess, processIdentity } from '../process/process.js';
 
 const execute=promisify(execFile);
@@ -26,12 +28,12 @@ export function publishEnvironment(home:string,bin:string,input:NodeJS.ProcessEn
   const config=loadConfig(home);
   if(input.CODEX_HOME)config.codexHome=input.CODEX_HOME;
   if(input.AGY_HOME)config.agyHome=input.AGY_HOME;
-                                                        
+
   const catalog=path.join(homedir(),'.codex','.tmp'),isolated=path.join(input.CODEX_HOME??config.codexHome??path.join(homedir(),'.codex'),'.tmp');
   if(path.resolve(catalog)!==path.resolve(isolated))for(const name of ['plugins','plugins.sha','app-server-remote-plugin-sync-v1']){
     const source=path.join(catalog,name),target=path.join(isolated,name);
     if(existsSync(source)&&!existsSync(target)){mkdirSync(isolated,{recursive:true});cpSync(source,target,{recursive:true});}
-                                                        
+
     if(process.platform==='win32'&&name==='plugins'&&path.resolve(catalog)!==path.resolve(isolated)&&existsSync(path.join(target,'.git')))
       execFileSync('git',['-C',target,'config','--local','core.longpaths','true'],{windowsHide:true,timeout:5000,stdio:'pipe'});
   }
@@ -43,10 +45,22 @@ export function publishEnvironment(home:string,bin:string,input:NodeJS.ProcessEn
     config[key]=resolved.prefix[0]??resolved.command;
   }
   writeConfiguration(home,CONFIG_FIELDS.filter(field=>!field.immutable&&configValue(config,field.internal)!==undefined).map(field=>({key:field.key,value:configValue(config,field.internal)})),'setup');
-                                               
+
   return{...input,PATH:[bin,...publishPath(home,input.PATH)].join(path.delimiter)};
 }
-                                            
+
+export function seedHistoricalHostConfig(home:string):void{
+  const config=loadConfig(home);
+  const codexEntry=config.codexCommand?{command:config.codexCommand}:{binary:config.codexBinary};
+  const hosts={codex:{...codexEntry,home:config.codexHome},agy:{binary:config.agyBinary,home:config.agyHome}};
+  writeFileSync(path.join(home,'config.managed.toml'),stringify({schema_version:1,hosts,partners:{codex:{profile_source:'host'},agy:{profile_source:'host'}}}),'utf8');
+}
+export function cacheSnapshot(directory:string){
+  const hashes=fileHashes(directory);
+  const mtimes=Object.fromEntries(Object.keys(hashes).map(file=>[file,statSync(path.join(directory,file),{bigint:true}).mtimeNs]));
+  return{hashes,mtimes};
+}
+
 export async function setupPublish(publish=path.join(PACKAGE_ROOT,'publish')):Promise<any>{
   const bin=path.join(path.dirname(bridgeHome()),'fixture-bin');mkdirSync(bin,{recursive:true});
   const {stdout}=await execute(process.execPath,['--no-warnings',path.join(publish,'agybridge.mjs'),'setup','--bin-dir',bin],{env:publishEnvironment(bridgeHome(),bin),windowsHide:true,timeout:90000,maxBuffer:8*1024*1024});

@@ -53,7 +53,8 @@ node publish/agybridge.mjs setup
 ### 更新与卸载
 
 ```sh
-agybridge update --from <新版本目录>   # 升级到新版本（源码构建后可直接运行 node publish/agybridge.mjs update）
+node <新版本目录>/agybridge.mjs update --from <新版本目录>   # 推荐：由新版本自己的安装程序升级（源码构建后运行 node publish/agybridge.mjs update --from publish）
+agybridge update --from <新版本目录>                        # 也可直接升级，但使用当前已装版本的安装程序（对更新过程本身的修复在下一次更新生效）
 agybridge setup --prepare-only         # 仅在私有目录生成插件文件，不改动 CLI 配置
 agybridge uninstall --dry-run          # 预览卸载操作
 agybridge uninstall                    # 卸载插件与命令（加 --purge 同时清理私有运行目录）
@@ -66,14 +67,14 @@ agybridge status                                             # 查看所有配�
 agybridge pair                                               # 查看未配对窗口与可接回的历史后台搭档
 agybridge pair --agy <ID> --codex <ID> [--replace]           # 手动指定两端配对
 agybridge pair --restore <原配对ID>                          # 接回已结束的原配对与原会话
-agybridge open codex                                         # 在前台临时接管后台 Codex 会话
+agybridge open codex                                         # 在前台临时接管后台 Codex 会话（窗口内修改权限后，关窗会由配对 AGY 询问保留或改回）
 agybridge open agy [--interrupt]                             # 暂停后台 AGY ACP 并在前台 agy --conversation 接管
 agybridge adopt codex [--session <ID>]                       # 将前台关闭后的 Codex 会话转交后台托管
 agybridge release codex                                      # 将后台 Codex 会话交还用户窗口
 agybridge retire --member <ID>                               # 重新核验并回收已解除配对的残留自有后台
 agybridge partner-profile codex|agy [--model <M>] [--effort <E>] [--service-tier <standard|fast>] [--reset]  # 查看或修改后台搭档模型、推理强度与服务档位
 agybridge pause / resume / unpair                            # 暂停、恢复或解除当前配对
-agybridge restart codex                                      # 空闲时平滑冷重启后台 Codex 运行时
+agybridge restart codex [--result <请求ID>]                  # 空闲时平滑冷重启后台 Codex 运行时，或按请求 ID 只读查询结果
 agybridge recover codex --dry-run / --turn <turn ID>         # 查看或显式恢复卡住/失败的后台 Codex 轮次
 agybridge recover codex --recycle [--dry-run | --incident <ID> --revision <REV> --reason <原因>]  # 按原会话与设置回收恢复卡死的后台 Codex
 agybridge watch [--once] [--json]                            # 实时查看双方消息流与问答状态

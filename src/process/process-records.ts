@@ -1,16 +1,37 @@
 import path from 'node:path';
 import { readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { managedMarker } from '../install/installation.js';
-import { retireDeadOwnedProcess, ownedProcesses, ownedRecordState, processRegistryRoot } from './owned-processes.js';
+import { retireDeadOwnedProcess, retireOwnedProcessRecord, ownedProcesses, ownedRecordState, ownedRecordPredatesBoot, ownedRecordMatchesGeneration, ownedContainerComplete, ownedContainerRetirementReady, predatesLinuxBoot, processRegistryRoot, type OwnedProcessRecord } from './owned-processes.js';
 import { probeProcesses } from './process.js';
 import {DEFAULT_RETENTION} from '../config/defaults.js';
-import {describeError} from '../shared/errors.js';
+import {BridgeError,describeError} from '../shared/errors.js';
 import {type RetentionConfig} from '../types.js';
-import { managedRuntimes, managedRuntimeState, removeManagedRuntime } from '../hosts/managed-runtimes.js';
+import { managedRuntimes, managedRuntimeState, removeManagedRuntime, runtimeFor, type ManagedRuntime, type RuntimeRecord } from '../hosts/managed-runtimes.js';
 import { capLog } from '../storage/logs.js';
+import { sameDirectory } from '../shared/files.js';
+
+interface BoundGeneration {home:string;peerId?:string;launchId?:string;native?:{pid:number;startedAt:string}}
+const runtimeGeneration=(home:string,runtime:ManagedRuntime|undefined):BoundGeneration|undefined=>runtime?.kind==='owned'&&runtime.state==='ready'&&!predatesLinuxBoot(runtime.bootId)?
+  {home,peerId:runtime.peerId,launchId:runtime.id,native:runtime.pid&&runtime.procStart?{pid:runtime.pid,startedAt:runtime.procStart}:undefined}:undefined;
+function supersededNativeGeneration(record:OwnedProcessRecord,binding:BoundGeneration|undefined):boolean{
+  if(record.releasedToUser||!binding?.native||!Number.isSafeInteger(binding.native.pid)||binding.native.pid<=0||typeof binding.native.startedAt!=='string'||!binding.native.startedAt||
+    !sameDirectory(record.home,binding.home)||binding.peerId!==record.peerId)return false;
+  if(record.windowsJob||record.posixGroup){
+    return !!record.proof.launchId&&!!binding.launchId&&record.proof.launchId!==binding.launchId&&ownedContainerComplete(record)&&
+      (!record.native||process.platform==='linux'&&ownedRecordPredatesBoot(record)||record.native.pid!==binding.native.pid||record.native.startedAt!==binding.native.startedAt);
+  }
+  return !record.windowsHolder&&!record.completionFile&&!record.posixControl&&!record.native&&!ownedRecordMatchesGeneration(record,binding.native);
+}
 
 export async function pruneDeadProcessRecords(home:string,options:{retention?:Partial<RetentionConfig>;referencedPeers?:Set<string>}={}):Promise<{owned:number;runtime:number;artifacts:number;notes:string[]}>{
   const snapshot=ownedProcesses(home),notes=[...snapshot.notes],runtime:{file:string;content:string;pid:number;generation:string}[]=[];
+  const bindings=new Map<string,BoundGeneration|undefined>();
+  let managed:RuntimeRecord[]=[];
+  try{managed=managedRuntimes(home);}catch(error){notes.push('保留无法核验的托管运行时记录：'+describeError(error));}
+  for(const peerId of new Set(managed.flatMap(record=>record.value.peerId?[record.value.peerId]:[])))try{
+    bindings.set('codex-runtime:'+peerId,runtimeGeneration(home,runtimeFor(home,{peerId},managed)?.value));
+  }catch(error){if((error as BridgeError).code!=='runtime_ambiguous')throw error;}
+  const currentGeneration=(record:OwnedProcessRecord)=>record.role==='codex-runtime'?runtimeGeneration(home,runtimeFor(home,{peerId:record.peerId!})?.value):undefined;
   const retention={...DEFAULT_RETENTION,...options.retention},now=Date.now();
   let names:string[]=[];
   try{names=readdirSync(path.join(home,'run'));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
@@ -28,15 +49,25 @@ export async function pruneDeadProcessRecords(home:string,options:{retention?:Pa
   for(const record of snapshot.records)if(!record.windowsJob&&!record.posixGroup)identities.set(key(record.identity.pid,record.identity.startedAt),{pid:record.identity.pid,procStart:record.identity.startedAt});
   for(const record of runtime)identities.set(key(record.pid,record.generation),{pid:record.pid,procStart:record.generation});
   const values=[...identities.values()],states=await probeProcesses(values),byIdentity=new Map(values.map((value,index)=>[key(value.pid,value.procStart),states[index]]));
-  await Promise.all(snapshot.records.filter(record=>record.windowsJob||record.posixGroup).map(async record=>{byIdentity.set(key(record.identity.pid,record.identity.startedAt),await ownedRecordState(record));}));
+  const containers=new Map<string,Awaited<ReturnType<typeof ownedRecordState>>>();
+  await Promise.all(snapshot.records.filter(record=>record.windowsJob||record.posixGroup).map(async record=>{containers.set(record.id,await ownedRecordState(record));}));
+  const recordState=(record:OwnedProcessRecord)=>process.platform==='linux'&&ownedRecordPredatesBoot(record)?'dead':containers.get(record.id)??byIdentity.get(key(record.identity.pid,record.identity.startedAt));
   let owned=0,removedRuntime=0,artifacts=0;
-  const activeLaunches=new Set(snapshot.records.filter(record=>byIdentity.get(key(record.identity.pid,record.identity.startedAt))!=='dead').map(record=>record.proof.launchId));
+  const activeLaunches=new Set(snapshot.records.filter(record=>recordState(record)!=='dead').map(record=>record.proof.launchId));
   try{
-    const managed=managedRuntimes(home),states=await Promise.all(managed.map(record=>managedRuntimeState(home,record.value)));
+    const states=await Promise.all(managed.map(record=>managedRuntimeState(home,record.value,snapshot.records)));
     for(let i=0;i<managed.length;i++)if(states[i]!=='dead'||managed[i]!.value.peerId&&options.referencedPeers?.has(managed[i]!.value.peerId!))activeLaunches.add(managed[i]!.value.id);else if(managed[i]!.value.failureCode!=='bootstrap_required')try{removeManagedRuntime(managed[i]!);removedRuntime++;}catch(error){notes.push('失效托管运行时记录清理未完成：'+describeError(error));}
   }catch(error){notes.push('保留无法核验的托管运行时记录：'+describeError(error));}
-  for(const record of snapshot.records)if(byIdentity.get(key(record.identity.pid,record.identity.startedAt))==='dead'&&!(record.peerId&&options.referencedPeers?.has(record.peerId)))try{
-    await retireDeadOwnedProcess(record);owned++;
+  for(const record of snapshot.records)if(recordState(record)==='dead')try{
+    const referenced=!!record.peerId&&!!options.referencedPeers?.has(record.peerId);
+    if(referenced&&!supersededNativeGeneration(record,bindings.get(record.role+':'+record.peerId)))continue;
+    const guard=referenced?()=>{
+      if(!supersededNativeGeneration(record,currentGeneration(record)))throw new BridgeError('process_record_changed','后继原生归属已经变化，保留旧代次记录。');
+    }:undefined;
+    const reason=referenced?'superseded-native-generation':'dead-generation';
+    if(record.windowsJob||record.posixGroup){if(!await ownedContainerRetirementReady(record)||!retireOwnedProcessRecord(record,reason,guard))continue;}
+    else if(!await retireDeadOwnedProcess(record,reason,guard))continue;
+    owned++;
   }catch(error){notes.push(`进程 ${record.identity.pid} 的失效归属记录清理未完成：${describeError(error)}`);}
   for(const record of runtime)if(byIdentity.get(key(record.pid,record.generation))==='dead')try{
     if(readFileSync(record.file,'utf8')===record.content){unlinkSync(record.file);removedRuntime++;}

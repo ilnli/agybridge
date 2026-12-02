@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { pruneDeadProcessRecords } from '../process/process-records.js';
 import { pruneProcessOwnership } from '../process/process-cleanup.js';
 import { processIdentity, liveProcess } from '../process/process.js';
-import { forgetOwnedProcess, ownedProcesses, processRegistryRoot, recordOwnedProcess, completeOwnedContainer, ownedContainerComplete, processRegistryDirectory, prepareProcessRegistry } from '../process/owned-processes.js';
+import { forgetOwnedProcess, ownedProcesses, processRegistryRoot, recordOwnedProcess, releaseOwnedProcess, completeOwnedContainer, ownedContainerComplete, ownedContainerRetirementReady, currentLinuxBootId, processRegistryDirectory, prepareProcessRegistry, type OwnedProcessRecord } from '../process/owned-processes.js';
 import {atomicJson} from '../shared/files.js';
 import { managedMarker } from '../install/installation.js';
 import { Store } from '../storage/store.js';
@@ -16,6 +16,18 @@ import { Broker, type Adapters } from '../broker/coordinator.js';
 import {DEFAULT_CONFIG} from '../config/defaults.js';
 import { FakeAdapter } from './support/fake-adapter.js';
 import { temporaryDirectory } from './support/temporary.js';
+import { saveManagedRuntime, type ManagedRuntime } from '../hosts/managed-runtimes.js';
+import { launchIndependentWindows } from '../process/windows/windows-background.js';
+import { requireIndependentWindows } from './support/windows-job.js';
+import { stopOwnedProcess } from '../process/process-stop.js';
+
+function differentGeneration(startedAt:string,offset=1):string{
+  if(/^\d+$/.test(startedAt))return(BigInt(startedAt)+BigInt(offset)).toString();
+
+  const generation=new Date(Date.parse(startedAt+' UTC')+offset*1000);
+  const [weekday,,month,year,time]=generation.toUTCString().split(' ');
+  return `${weekday!.slice(0,-1)} ${month} ${String(generation.getUTCDate()).padStart(2,' ')} ${time} ${year}`;
+}
 
 test('周期回收删除已死及复用 PID 的旧代次记录，保留活进程、外来及损坏证据',async t=>{
   const temp=temporaryDirectory(),home=path.join(temp.directory,'bridge'),run=path.join(home,'run');mkdirSync(run,{recursive:true});
@@ -26,7 +38,7 @@ test('周期回收删除已死及复用 PID 的旧代次记录，保留活进程
   await recordOwnedProcess(home,{role:'proxy',identity,parent,proof:{kind:'spawn'}});
   await recordOwnedProcess(home,{role:'broker',identity:parent,proof:{kind:'spawn'}});
   const runtime=(name:string,pid:number,generation:string,owner=managedMarker(home))=>{const file=path.join(run,`runtime-${name}.json`);atomicJson(file,{owner,pid,generation,entry:process.execPath});return file;};
-  const dead=runtime('dead',identity.pid,identity.startedAt),reused=runtime('reused',parent.pid,parent.startedAt+'0'),live=runtime('live',parent.pid,parent.startedAt),foreign=runtime('foreign',identity.pid,identity.startedAt,'other-owner');
+  const dead=runtime('dead',identity.pid,identity.startedAt),reused=runtime('reused',parent.pid,differentGeneration(parent.startedAt)),live=runtime('live',parent.pid,parent.startedAt),foreign=runtime('foreign',identity.pid,identity.startedAt,'other-owner');
   const broken=path.join(run,'runtime-broken.json');writeFileSync(broken,'{未完成的记录','utf8');
   child.kill();await closed;
   const result=await pruneDeadProcessRecords(home);
@@ -34,6 +46,94 @@ test('周期回收删除已死及复用 PID 的旧代次记录，保留活进程
   assert.equal(existsSync(dead),false);assert.equal(existsSync(reused),false);
   for(const file of [live,foreign,broken])assert.equal(existsSync(file),true);
   assert.deepEqual(ownedProcesses(home).records.map(record=>record.identity.pid),[process.pid]);assert.equal(liveProcess(process.pid),true);
+});
+
+test('周期维护只归档有完成凭据的旧容器，不向仍存活的持有器发送信号',async t=>{
+  const temp=temporaryDirectory(),home=temp.directory,identity=await processIdentity(process.pid),peerId=randomUUID(),launchId=randomUUID();
+  const holder=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true}),closed=once(holder,'close');
+  t.after(async()=>{if(holder.exitCode===null&&holder.signalCode===null)holder.kill();await closed;for(const record of ownedProcesses(home).records){if(record.windowsJob||record.posixGroup)completeOwnedContainer(record);forgetOwnedProcess(record);}await temp.cleanup();});
+  await once(holder,'spawn');const holderIdentity=await processIdentity(holder.pid!);
+  await recordOwnedProcess(home,{role:'host-control',identity:holderIdentity,parent:identity,proof:{kind:'spawn'}});
+  saveManagedRuntime(home,{id:launchId,peerId,owner:managedMarker(home),kind:'owned',state:'ready',endpoint:'current-container-test',createdAt:Date.now(),pid:identity.pid,procStart:identity.startedAt});
+  const oldGeneration=differentGeneration(identity.startedAt);
+  const input={role:'codex-runtime' as const,identity:{...identity,startedAt:oldGeneration},peerId,proof:{kind:'spawn' as const,launchId:randomUUID()},windowsJob:'isolated-completed-job',windowsHolder:holderIdentity,native:{pid:identity.pid,startedAt:oldGeneration}};
+  const old=await recordOwnedProcess(home,input),nonComplete=await recordOwnedProcess(home,{...input,identity,windowsJob:undefined,windowsHolder:undefined,posixGroup:true,native:identity}),current=await recordOwnedProcess(home,{...input,proof:{kind:'spawn',launchId},native:identity});
+  completeOwnedContainer(old);completeOwnedContainer(current);
+  const result=await pruneDeadProcessRecords(home,{referencedPeers:new Set([peerId])});
+  assert.equal(result.owned,process.platform==='win32'?0:1);assert.deepEqual(result.notes,[]);assert.equal(liveProcess(holder.pid!),true);
+  const remaining=ownedProcesses(home).records.map(record=>record.id);assert.equal(remaining.includes(old.id),process.platform==='win32','Windows 旧空凭据缺少可重新核验的 Job 时继续保留');assert.ok(remaining.includes(current.id));assert.ok(remaining.includes(nonComplete.id));
+  assert.equal(ownedContainerComplete(old),true,'归档仍保留完成凭据');
+});
+
+test('Windows 旧推断完成凭据仍须核验 Job，存活成员及查询错误都阻止退休',{skip:process.platform!=='win32',timeout:30000},async t=>{
+  if(!await requireIndependentWindows(t))return;
+  const temp=temporaryDirectory(),home=temp.directory,peerId=randomUUID(),identity=await processIdentity(process.pid);
+  mkdirSync(path.join(home,'run'),{recursive:true});
+  const record=await launchIndependentWindows({home,executable:process.execPath,args:['-e','setInterval(()=>{},1000)'],cwd:home,env:process.env,logfile:path.join(home,'run','live.log'),role:'codex-runtime',launchId:randomUUID(),peerId});
+
+  t.after(async()=>{await stopOwnedProcess(record.identity);completeOwnedContainer(record);await releaseOwnedProcess(record);await temp.cleanup();});
+  saveManagedRuntime(home,{id:randomUUID(),peerId,owner:managedMarker(home),kind:'owned',state:'ready',endpoint:'newer-runtime',createdAt:Date.now(),pid:identity.pid,procStart:identity.startedAt});
+  completeOwnedContainer(record);
+  assert.equal(await ownedContainerRetirementReady({...record,identity:{...record.identity,startedAt:differentGeneration(record.identity.startedAt)}}),false,'身份查询失败不能当作 Job 已消失');
+  const result=await pruneDeadProcessRecords(home,{referencedPeers:new Set([peerId])});assert.equal(result.owned,0);assert.deepEqual(result.notes,[]);
+  assert.ok(ownedProcesses(home).records.some(value=>value.id===record.id));assert.equal(liveProcess(record.identity.pid),true);assert.equal(liveProcess(record.windowsHolder!.pid),true);
+  await stopOwnedProcess(record.windowsHolder!);
+  assert.equal(liveProcess(record.identity.pid),true,'持有器退出不等于无名 Job 的成员退出');
+  assert.equal(await ownedContainerRetirementReady(record),false,'Job 名字消失不能补足旧完成凭据的证明');
+  assert.equal((await pruneDeadProcessRecords(home,{referencedPeers:new Set([peerId])})).owned,0);
+  assert.ok(ownedProcesses(home).records.some(value=>value.id===record.id));assert.equal(liveProcess(record.identity.pid),true);
+});
+
+test('Codex 旧单进程证明只由唯一就绪的自有运行时代次取代，未知和歧义仍保留',async t=>{
+  const temp=temporaryDirectory(),home=temp.directory,identity=await processIdentity(process.pid),old={...identity,startedAt:differentGeneration(identity.startedAt)},references=new Set<string>(),kept:string[]=[];
+  t.after(async()=>{for(const record of ownedProcesses(home).records)forgetOwnedProcess(record);await temp.cleanup();});
+  const cases:{state?:ManagedRuntime['state'];kind?:ManagedRuntime['kind'];duplicate?:boolean;noNative?:boolean;current?:boolean}[]=[
+    {},{state:'starting'},{state:'failed'},{kind:'legacy'},{duplicate:true},{noNative:true},{current:true},
+  ];
+  for(const [index,entry] of cases.entries()){
+    const peerId=randomUUID(),id=randomUUID(),native=entry.current?old:identity;references.add(peerId);
+    const runtime:ManagedRuntime={id,peerId,owner:managedMarker(home),kind:entry.kind??'owned',state:entry.state??'ready',endpoint:'test-runtime-'+index,createdAt:Date.now(),
+      ...(!entry.noNative?{pid:native.pid,procStart:native.startedAt}:{})};saveManagedRuntime(home,runtime);
+    if(entry.duplicate)saveManagedRuntime(home,{...runtime,id:randomUUID(),endpoint:runtime.endpoint+'-other'});
+    const record=await recordOwnedProcess(home,{role:'codex-runtime',identity:old,peerId,sessionId:randomUUID(),configHome:path.join(home,'previous-config'),proof:{kind:'legacy-ledger'}});
+    if(index)kept.push(record.id);
+  }
+  const result=await pruneDeadProcessRecords(home,{referencedPeers:references});assert.equal(result.owned,1);assert.deepEqual(result.notes,[]);
+  assert.deepEqual(ownedProcesses(home).records.map(record=>record.id).sort(),kept.sort());assert.equal(liveProcess(process.pid),true);
+});
+
+test('进程核验期间 Codex 后继从就绪变回启动中时保留原证明',async t=>{
+  const temp=temporaryDirectory(),home=temp.directory,identity=await processIdentity(process.pid),peerId=randomUUID();
+  t.after(async()=>{for(const record of ownedProcesses(home).records)forgetOwnedProcess(record);await temp.cleanup();});
+  const runtime:ManagedRuntime={id:randomUUID(),peerId,owner:managedMarker(home),kind:'owned',state:'ready',endpoint:'runtime-race',createdAt:Date.now(),pid:identity.pid,procStart:identity.startedAt};saveManagedRuntime(home,runtime);
+  const record=await recordOwnedProcess(home,{role:'codex-runtime',identity:{...identity,startedAt:differentGeneration(identity.startedAt)},peerId,proof:{kind:'spawn'}});
+  const pending=pruneDeadProcessRecords(home,{referencedPeers:new Set([peerId])});saveManagedRuntime(home,{...runtime,state:'starting'});
+  const result=await pending;assert.equal(result.owned,0);assert.match(result.notes.join(' '),/后继原生归属已经变化/);assert.deepEqual(ownedProcesses(home).records.map(value=>value.id),[record.id]);
+});
+
+test('Linux 旧启动的单进程证明不会因 PID 和 tick 恰好复用而永久保留',{skip:process.platform!=='linux'},async t=>{
+  const temp=temporaryDirectory(),home=temp.directory,identity=await processIdentity(process.pid),peerId=randomUUID(),sessionId=randomUUID(),launchId=randomUUID();
+  t.after(async()=>{for(const record of ownedProcesses(home).records)forgetOwnedProcess(record);await temp.cleanup();});
+  saveManagedRuntime(home,{id:launchId,peerId,owner:managedMarker(home),kind:'owned',state:'ready',endpoint:'linux-boot-id-test',createdAt:Date.now(),pid:identity.pid,procStart:identity.startedAt,bootId:currentLinuxBootId()});
+  const input={role:'codex-runtime' as const,identity,peerId,sessionId,configHome:home,proof:{kind:'spawn' as const,launchId}};
+  const previous=await recordOwnedProcess(home,input),current=await recordOwnedProcess(home,input);
+  atomicJson(path.join(processRegistryDirectory(home),previous.id+'.json'),{...previous,bootId:'previous-boot'});
+  const result=await pruneDeadProcessRecords(home,{referencedPeers:new Set([peerId])});assert.equal(result.owned,1);assert.deepEqual(result.notes,[]);
+  assert.deepEqual(ownedProcesses(home).records.map(record=>record.id),[current.id]);assert.equal(liveProcess(process.pid),true);
+});
+
+test('旧容器完成证明不覆盖相同 PID 和启动代次的直接进程存活证明',async t=>{
+  const temp=temporaryDirectory(),home=temp.directory,identity=await processIdentity(process.pid),peerId=randomUUID(),sessionId=randomUUID();
+  t.after(async()=>{for(const record of ownedProcesses(home).records)forgetOwnedProcess(record);await temp.cleanup();});
+  saveManagedRuntime(home,{id:randomUUID(),peerId,owner:managedMarker(home),kind:'owned',state:'ready',endpoint:'container-plain-test',createdAt:Date.now(),pid:identity.pid,procStart:differentGeneration(identity.startedAt),bootId:currentLinuxBootId()});
+  const input={role:'codex-runtime' as const,identity,peerId,sessionId,configHome:home,proof:{kind:'spawn' as const,launchId:randomUUID()}};
+  const plain=await recordOwnedProcess(home,input),container=await recordOwnedProcess(home,{...input,posixGroup:true});
+  if(process.platform==='linux')atomicJson(path.join(processRegistryDirectory(home),container.id+'.json'),{...container,bootId:'previous-boot'});
+  else completeOwnedContainer(container);
+  const result=await pruneDeadProcessRecords(home,{referencedPeers:new Set([peerId])});
+  assert.equal(result.owned,process.platform==='linux'?1:0);assert.deepEqual(result.notes,[]);assert.equal(liveProcess(process.pid),true);
+  const remaining=ownedProcesses(home).records.map(record=>record.id);assert.ok(remaining.includes(plain.id),'旧容器不能覆盖直接查询仍存活的单进程证明');
+  assert.equal(remaining.includes(container.id),process.platform!=='linux','缺少启动代号且同一组仍活着时，空凭据不能授权退休');
 });
 
 test('退出后保留最小归属快照但不再授权回收，周期维护只删除本安装过期快照',async t=>{
@@ -68,7 +168,7 @@ test('旧版和迟到的退休凭据按本 home 迁移，不让孤立 done 文�
   const unknown=path.join(processRegistryDirectory(home),'unknown.done');writeFileSync(unknown,'未知证据','utf8');
   const first=await pruneProcessOwnership(home);assert.equal(first.removed,false);assert.match(first.notes.join(' '),/无法核验/);assert.equal(existsSync(unknown),true);
   assert.equal(existsSync(record.completionFile!),false);assert.equal(ownedContainerComplete(record),true);
-                               
+
   const {unlinkSync}=await import('node:fs');unlinkSync(unknown);
   const result=await pruneProcessOwnership(home);assert.deepEqual(result.notes,[]);assert.equal(result.removed,true);
 });
@@ -100,7 +200,7 @@ test('旧版临时完成目录已丢失时，确认退出的事实仍能保存�
 
 test('协调器启动维护回收失效运行时记录，关闭等待维护完成',async t=>{
   const temp=temporaryDirectory(),home=path.join(temp.directory,'bridge'),run=path.join(home,'run');mkdirSync(run,{recursive:true});
-  const identity=await processIdentity(process.pid),file=path.join(run,'runtime-stale.json');atomicJson(file,{owner:managedMarker(home),pid:identity.pid,generation:identity.startedAt+'0',entry:process.execPath});
+  const identity=await processIdentity(process.pid),file=path.join(run,'runtime-stale.json');atomicJson(file,{owner:managedMarker(home),pid:identity.pid,generation:differentGeneration(identity.startedAt),entry:process.execPath});
   const store=new Store(path.join(home,'agybridge.db')),broker=new Broker(store,DEFAULT_CONFIG,{codex:new FakeAdapter(),agy:new FakeAdapter()} as unknown as Adapters,home);
   t.after(async()=>{await broker.stop();store.close();await temp.cleanup();});
   await broker.start();await broker.stop();assert.equal(existsSync(file),false);
