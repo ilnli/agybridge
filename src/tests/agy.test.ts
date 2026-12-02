@@ -136,7 +136,7 @@ rl.on('line', line => {
 `;
 
 test('ACP 输出通道关闭时，未完成的轮次结束等待并回收子进程',async t=>{
-  const child=spawn(process.execPath,['-e',"process.stdin.once('data',()=>process.stdout.end());setInterval(()=>{},1000)"],{stdio:'pipe'});
+  const child=spawn(process.execPath,['-e',"process.stdin.once('data',()=>require('node:fs').closeSync(1));setInterval(()=>{},1000)"],{stdio:'pipe'});
   const closed=once(child,'close'),client=new AcpClient(child);
   t.after(async()=>{child.kill();await closed;});
   await assert.rejects(client.prompt('acp-session','hello'),{code:'acp_exited',uncertain:true});
