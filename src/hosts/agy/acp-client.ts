@@ -83,6 +83,8 @@ export class AcpClient extends EventEmitter {
     };
     child.once('error',error=>disconnect(new DeliveryError('acp_error',`AGY ACP 进程错误：${error.message}`,true)));
     child.stdin.on('error',error=>disconnect(new DeliveryError('acp_closed',`AGY ACP 输入已关闭：${error.message}`,true)));
+    child.stdout.on('error',error=>disconnect(new DeliveryError('acp_exited',`AGY ACP 输出错误：${error.message}`,true)));
+    child.stdout.once('close',()=>reader.close());
     reader.once('close',()=>{
       const tail=this.stderrTail.trim();
       disconnect(new DeliveryError('acp_exited',`AGY ACP 输出已关闭${tail?'：'+tail.slice(-300):'。'}`,true));
