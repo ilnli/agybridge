@@ -143,7 +143,7 @@ test('退休的原生代次不制造活动预约歧义；无关损坏归属保�
 test('握手前失败仍回收本次创建的完整容器，并允许下次重新启动',{timeout:60000},async t=>{
   if(!await requireIndependentWindows(t))return;
   const home=temporary(t);await ensureHome(home);const script=path.join(home,'failed-start.cjs'),output=path.join(home,'created.json');
-  writeFileSync(script,`const{spawn}=require('node:child_process'),fs=require('node:fs');if(process.argv.includes('--help')){process.stdout.write('fixture app-server');}else{const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(output)},JSON.stringify({wrapper:process.pid,child:child.pid}));setInterval(()=>{},1000);}`,'utf8');
+  writeFileSync(script,`const{spawn}=require('node:child_process'),fs=require('node:fs');if(process.argv.includes('--help')){process.stdout.write('fixture app-server');}else{const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(output)},JSON.stringify({wrapper:process.pid,child:child.pid,launchEnvironment:{path:process.env.PATH,pathExt:process.env.PATHEXT}}));setInterval(()=>{},1000);}`,'utf8');
   const adapter=new CodexAdapter({...DEFAULT_CONFIG,codexCommand:[process.execPath,script],codexHome:home},home);t.after(async()=>{adapter.close();assert.deepEqual(await releaseRecordedProcesses(home,()=>true),[]);});
   let attempts=0,lastId:string|undefined,identities:Awaited<ReturnType<typeof processIdentity>>[]=[],container:OwnedProcessRecord|undefined;
 
@@ -153,7 +153,9 @@ test('握手前失败仍回收本次创建的完整容器，并允许下次重�
     while(!existsSync(output)){assert.ok(Date.now()<deadline,'启动夹具未创建后代');await delay(20);}
     const created=JSON.parse(readFileSync(output,'utf8'));
     identities=await Promise.all([processIdentity(created.wrapper),processIdentity(created.child)]);
-    const launchId=runtimeFor(home,{peerId:'failed-start'})!.value.id;
+    const saved=runtimeFor(home,{peerId:'failed-start'})!.value,launchId=saved.id;
+    assert.equal(saved.profileId,undefined,'显式启动命令无需用户启动档案');
+    assert.deepEqual(saved.launchEnvironment,created.launchEnvironment,'准备启动的命令环境须在预约时保存，且与真实子进程继承值一致');
     container=ownedProcesses(home).records.find(record=>record.proof.launchId===launchId&&(record.windowsJob||record.posixGroup));
     attempts++;throw new BridgeError('process_launch_unverified','夹具拒绝原生交接');
   };
@@ -168,7 +170,7 @@ test('握手前失败仍回收本次创建的完整容器，并允许下次重�
     assert.equal(ownedProcesses(home).records.some(record=>record.proof.launchId===saved.id),false);
     for(const identity of identities)assert.equal(await ownedProcessState(identity),'dead');unlinkSync(output);
     assert.ok(container);
-                                                 
+
     atomicJson(path.join(processRegistryDirectory(home),container.id+'.json'),container);
     const pending={...saved,pid:undefined,procStart:undefined,launchSettled:undefined};saveManagedRuntime(home,pending);
     assert.equal(await managedRuntimeState(home,pending),'dead');assert.equal(await managedRuntimeNativeState(home,pending),'dead');
@@ -273,7 +275,7 @@ test('无关原生大帧触及传输保护，保留明确原因且不无限扩�
   const home=temporary(t);await ensureHome(home);
   const { WebSocketServer }=await import('ws');
   const server=new WebSocketServer({host:'127.0.0.1',port:0});await once(server,'listening');
-                                           
+
   t.after(()=>new Promise<void>(resolve=>{for(const client of server.clients)client.terminate();server.close(()=>resolve());}));
   const payload=JSON.stringify({jsonrpc:'2.0',method:'large/fixture',params:{text:'x'.repeat(17*1024*1024)}});
   server.on('connection',socket=>socket.on('message',data=>{const request=JSON.parse(String(data));if(request.method==='initialize')socket.send(JSON.stringify({jsonrpc:'2.0',id:request.id,result:codexInitializeResult}));else socket.send(payload);}));

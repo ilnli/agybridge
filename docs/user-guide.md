@@ -47,7 +47,7 @@ node publish/agybridge.mjs setup
 ### 让插件生效并自检
 
 1. **AGY**：新开 `agy` 窗口，或恢复已有会话（`agy --conversation <会话ID>`）加载 `agybridge` 插件。
-2. **Codex**：新开一个会话，在 `/hooks` 中信任 `agybridge` 的 hooks（后台专用 App Server 主路径通过原生接口收信，embedded / 共用 daemon 兼容路径需信任 hooks）。
+2. **Codex**：新开一个会话，在 `/hooks` 中信任 `agybridge` 的 hooks（后台专用 App Server 主路径通过原生接口收信，embedded / 共用 daemon 兼容路径需信任 hooks）。更新插件后重新信任一次即可：`agybridge` 会在后台 Codex 空闲时自动按原会话重启以加载新 hooks，用户自行打开的 Codex 窗口按提示退出并运行 `codex resume <会话ID>` 恢复。
 3. **检查状态**：运行 `agybridge doctor` 核对两端 CLI、插件、MCP 与本地 IPC 状态。
 
 ### 更新与卸载
@@ -67,12 +67,12 @@ agybridge status                                             # 查看所有配�
 agybridge pair                                               # 查看未配对窗口与可接回的历史后台搭档
 agybridge pair --agy <ID> --codex <ID> [--replace]           # 手动指定两端配对
 agybridge pair --restore <原配对ID>                          # 接回已结束的原配对与原会话
-agybridge open codex                                         # 在前台临时接管后台 Codex 会话（窗口内修改权限后，关窗会由配对 AGY 询问保留或改回）
+agybridge open codex                                         # 在前台临时接管后台 Codex 会话（待刷新 hooks 且空闲时先按原会话重启；关窗后由配对 AGY 询问权限改动）
 agybridge open agy [--interrupt]                             # 暂停后台 AGY ACP 并在前台 agy --conversation 接管
 agybridge adopt codex [--session <ID>]                       # 将前台关闭后的 Codex 会话转交后台托管
 agybridge release codex                                      # 将后台 Codex 会话交还用户窗口
 agybridge retire --member <ID>                               # 重新核验并回收已解除配对的残留自有后台
-agybridge partner-profile codex|agy [--model <M>] [--effort <E>] [--service-tier <standard|fast>] [--reset]  # 查看或修改后台搭档模型、推理强度与服务档位
+agybridge partner-profile codex|agy [--model <M>] [--effort <E>] [--service-tier <档位>] [--reset]  # 查看或修改后台搭档模型、推理强度与 Codex 服务档位（standard/fast 或原样档位名）
 agybridge pause / resume / unpair                            # 暂停、恢复或解除当前配对
 agybridge restart codex [--result <请求ID>]                  # 空闲时平滑冷重启后台 Codex 运行时，或按请求 ID 只读查询结果
 agybridge recover codex --dry-run / --turn <turn ID>         # 查看或显式恢复卡住/失败的后台 Codex 轮次

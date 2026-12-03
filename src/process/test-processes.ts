@@ -1,9 +1,10 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import {atomicJson,readJson} from '../shared/files.js';
 import {delay} from '../shared/time.js';
 import { type ProcessIdentity } from './process.js';
+import {parseProcProcess} from './posix/posix-process.js';
 import { ownedProcesses, ownedRecordState, processRegistryDirectory, processRegistryRoot, releaseRecordedProcesses, ownedContainerComplete, completeOwnedContainer, type OwnedProcessRecord } from './owned-processes.js';
 import { ownedProcessState, stopOwnedProcess, stopOwnedGroup } from './process-stop.js';
 import { stopWindowsJob } from './windows/windows-hook-identity.js';
@@ -32,6 +33,32 @@ function testRecords<T>(directory:string,report?:(file:string,error:unknown)=>vo
   });
 }
 function roots():TestRoot[]{return testRecords<TestRoot>(rootsDirectory()).filter(value=>value.scope===process.env.AGYBRIDGE_TEST_SCOPE);}
+function allowedTestDirectory(value:string,registered:TestRoot[],protectedHomes:string[]):boolean{
+  return!protectedHomes.some(home=>inside(home,value))&&registered.some(root=>{try{return inside(root.directory,value);}catch(error){if(['EPERM','EACCES','ENOENT'].includes((error as NodeJS.ErrnoException).code??''))return false;throw error;}});
+}
+export interface TestServiceIdentity {pid:number;startedAt:string;home:string}
+
+export function snapshotTestServices():TestServiceIdentity[]{
+  if(process.platform!=='linux')return[];
+  return readdirSync('/proc').filter(name=>/^\d+$/.test(name)).flatMap(name=>{
+    try{
+      const directory='/proc/'+name,args=readFileSync(directory+'/cmdline','utf8').split('\0').filter(Boolean);
+      if(args.at(-1)!=='service')return[];
+      const home=readFileSync(directory+'/environ','utf8').split('\0').find(value=>value.startsWith('AGYBRIDGE_HOME='))?.slice('AGYBRIDGE_HOME='.length);
+      if(!home||!path.isAbsolute(home))return[];
+      const identity=parseProcProcess(Number(name),readFileSync(directory+'/stat','utf8'));
+      return['Z','X'].includes(identity.state??'')?[]:[{pid:identity.pid,startedAt:identity.startedAt,home}];
+    }catch(error){
+      if(['ENOENT','ESRCH','EACCES','EPERM'].includes((error as NodeJS.ErrnoException).code??''))return[];
+      throw error;
+    }
+  });
+}
+export function testServiceLeaks(before:TestServiceIdentity[]):TestServiceIdentity[]{
+  const registered=roots(),protectedHomes=JSON.parse(process.env.AGYBRIDGE_TEST_PROTECTED_HOMES??'[]') as string[];
+  const existing=new Set(before.map(value=>value.pid+':'+value.startedAt));
+  return snapshotTestServices().filter(value=>!existing.has(value.pid+':'+value.startedAt)&&allowedTestDirectory(value.home,registered,protectedHomes));
+}
 export function registerTestDirectory(directory:string,processRegistry?:string):void{
   const scope=process.env.AGYBRIDGE_TEST_SCOPE;if(!scope)return;
   if(processRegistry&&(!inside(directory,processRegistry)||path.resolve(directory)===path.resolve(processRegistry)))throw Error('子测试进程登记目录必须位于隔离夹具内');
@@ -60,7 +87,7 @@ export async function cleanupTestProcesses(directory?:string):Promise<{pids:numb
   if(!process.env.AGYBRIDGE_TEST_SCOPE)return{pids:[],notes:[],processes:[],diagnostics:[]};
   const notes:string[]=[],pids:number[]=[],identities=new Map<string,Pick<ProcessIdentity,'pid'|'startedAt'>>(),diagnostics:string[]=[],ownershipNotes=new Set<string>();
   const registered=roots(),protectedHomes=JSON.parse(process.env.AGYBRIDGE_TEST_PROTECTED_HOMES??'[]') as string[];
-  const allowed=(value:string)=>!protectedHomes.some(home=>inside(home,value))&&registered.some(root=>{try{return inside(root.directory,value);}catch(error){if(['EPERM','EACCES','ENOENT'].includes((error as NodeJS.ErrnoException).code??''))return false;throw error;}});
+  const allowed=(value:string)=>allowedTestDirectory(value,registered,protectedHomes);
   const rejected=new Set<string>(),reject=(home:string)=>{if(!rejected.has(home)){rejected.add(home);notes.push('拒绝清理未登记的测试目录：'+home+'；未关闭协调器或释放其进程。');}};
   if(directory&&!allowed(directory)){reject(directory);return{pids,notes,processes:[],diagnostics};}
   const permitted=(home:string)=>{if(allowed(home))return true;reject(home);return false;};

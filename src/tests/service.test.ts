@@ -3,7 +3,7 @@ import { VERSION } from '../version.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, rmdirSync, readlinkSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { brokerCall, ensureBroker, listenBroker } from '../ipc/ipc.js';
@@ -19,6 +19,26 @@ import { temporaryDirectory } from './support/temporary.js';
 import { liveProcess, processIdentity } from '../process/process.js';
 import { reserveBrokerStartup, type StartupReservation } from '../broker/broker-startup.js';
 import { requireIndependentWindows } from './support/windows-job.js';
+
+test('协调器脱离启动目录后仍能工作，安装源删除不影响长驻目录',{skip:process.platform!=='linux'},async t=>{
+  const temporary=temporaryDirectory(),home=path.join(temporary.directory,'bridge'),source=path.join(temporary.directory,'source');
+  mkdirSync(source);let pid:number|undefined;
+  t.after(async()=>{
+    if(pid&&liveProcess(pid)){
+      await brokerCall('shutdown',{releaseOwned:false},{home,start:false});
+      await within((async()=>{while(liveProcess(pid!))await delay(30);})(),4000,()=> '隔离协调器未退出');
+    }
+    await temporary.cleanup();
+  });
+  const script=`import{brokerCall}from${JSON.stringify(new URL('../ipc/ipc.js',import.meta.url).href)};console.log(JSON.stringify(await brokerCall('ping',{}, {home:process.env.AGYBRIDGE_HOME})));`;
+  const child=spawn(process.execPath,['--no-warnings','--input-type=module','-e',script],{cwd:source,env:{...process.env,AGYBRIDGE_HOME:home},stdio:['ignore','pipe','pipe'],windowsHide:true});
+  let output='',errors='';child.stdout!.on('data',chunk=>output+=chunk);child.stderr!.on('data',chunk=>errors+=chunk);
+  await within(once(child,'close'),15000,()=> '隔离启动者未退出');assert.equal(child.exitCode,0,errors);
+  pid=JSON.parse(output.trim()).pid;
+  assert.equal(readlinkSync('/proc/'+pid+'/cwd'),realpathSync(home));
+  rmdirSync(source);
+  assert.equal((await brokerCall('ping',{}, {home,start:false})).pid,pid);
+});
 
 test('交接关闭校验预约令牌与协调器代次，旧调用不能关闭新协调器',async t=>{
   const temporary=temporaryDirectory(),home=temporary.directory;let lease:StartupReservation|undefined,logs='';
@@ -69,7 +89,7 @@ test('多个客户端竞争启动同一协调器时只保留一个实例，正�
   });
   const responses=await Promise.all(Array.from({length:4},()=>brokerCall('ping',{}, {home})));
   pid=responses[0].pid;assert.equal(new Set(responses.map(r=>r.pid)).size,1);
-                                  
+
   await delay(300);
   const log=readFileSync(path.join(home,'run','broker.log'),'utf8');assert.doesNotMatch(log,/EADDRINUSE|already_running|ExperimentalWarning/);
 });
@@ -82,7 +102,7 @@ test('已有启动预约时等待完整 Windows 启动窗口，不提前报错�
   t.after(async()=>{clearTimeout(timer);if(starting)await(await starting).close();await release();await temporary.cleanup();});
   const connect=net.createConnection,address=ipcAddress(home);
   t.mock.method(net,'createConnection',(...args:any[])=>{
-                                          
+
     if(args[0]===address&&++probes===2)timer=setTimeout(()=>{
       starting=listenBroker(home,async method=>{assert.equal(method,'ping');return{pid:process.pid};});
     },10000);
@@ -178,7 +198,7 @@ for (const scenario of ['正常', '无关闭回执', '启动尚未完成'] as co
         const respond = () => { socket.send(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }), () => {}); };
         if (scenario === '启动尚未完成' && request.method === 'thread/read') { finishStartup = respond; return; }
         respond();
-                                           
+
         if (scenario === '无关闭回执' && request.method === 'thread/read') socket.pause();
       });
     });

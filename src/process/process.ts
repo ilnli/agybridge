@@ -36,7 +36,7 @@ export function liveProcess(pid: number): boolean {
 
 
 
-                                            
+
 export async function nativeConfigHome(identity:ProcessIdentity,host:'codex'|'agy'):Promise<string|undefined>{
   if(process.platform!=='linux')return;
   let configured:string|undefined;
@@ -72,7 +72,7 @@ export async function processIdentity(pid: number): Promise<ProcessIdentity> {
     if (!result) throw new BridgeError('process_missing', '会话进程已经结束。');
     return result;
   };
-                                      
+
   if(pid!==process.pid)return read();
   if(!ownIdentity){ownIdentity=read();void ownIdentity.catch(()=>{ownIdentity=undefined;});}
   return ownIdentity;
@@ -103,8 +103,8 @@ export async function processDescendants(root:Pick<ProcessIdentity,'pid'|'starte
       rows=stdout.split('\n').flatMap(line=>{const value=parsePsProcess(line);return value?[value]:[];});
     }
   }catch(error){if((error as {code?:number}).code===1)return[];throw error;}
-                                       
-                                            
+
+
   const refresh=async(values:ProcessIdentity[])=>process.platform!=='darwin'?values:(await Promise.all(values.map(async value=>{if(value.image)return[value];try{return[await processIdentity(value.pid)];}catch(error){if((error as BridgeError).code==='process_missing')return[];throw error;}}))).flat();
   if(container?.posixGroup)return refresh(rows.filter(value=>value.pid!==root.pid));
   const found=new Map<number,ProcessIdentity>([[root.pid,identity]]);let added:boolean;
@@ -116,12 +116,12 @@ export async function nativeDescendant(rootPid:number,host:'codex'|'agy',started
   let rows:ProcessIdentity[];
   const minimum=process.platform==='win32'?BigInt(startedAt-2000)*10000n+116444736000000000n:undefined;
   {
-                                                           
+
     try{
       let root:ProcessIdentity|undefined;
       try{root=await processIdentity(rootPid);}catch(error){if((error as BridgeError).code!=='process_missing'||!container)throw error;}
       if(root&&container&&root.startedAt!==container.identity.startedAt)throw new BridgeError('launch_owner_unverified','启动入口代次已改变，未沿用原容器。');
-                                                   
+
       if(root&&!['Z','X'].includes(root.state??'')&&(!minimum||BigInt(root.startedAt)>=minimum)&&
         (endpoint?codexDedicatedEndpointArguments(await codexArguments(root),endpoint):new RegExp('^'+host+'(?:\\.exe)?$','i').test(root.name)))return root;
       rows=[...(root?[root]:[]),...await processDescendants(container?.identity??root!,container)];
@@ -143,12 +143,12 @@ export async function nativeDescendant(rootPid:number,host:'codex'|'agy',started
       if(codexDedicatedEndpointArguments(await codexArguments(value),endpoint))candidates.push(value);
     }catch(error){if((error as BridgeError).code!=='process_missing'&&!['ENOENT','ESRCH'].includes((error as NodeJS.ErrnoException).code??''))throw error;}
   }
-                                                     
+
   const native=selectNativeHost(candidates,rows);
   return native;
 }
 
-                                      
+
 export function selectNativeHost(candidates:ProcessIdentity[],rows:ProcessIdentity[]):ProcessIdentity{
   const byPid=new Map(rows.map(value=>[value.pid,value])),ids=new Set(candidates.map(value=>value.pid));
   const roots=candidates.filter(value=>{
@@ -199,7 +199,7 @@ export async function agyProcessIdentity(timeout=10000,originPid=process.ppid,wi
 
 export function matchesProcess(record: { procStart?: string; procStartFt?: string }, process: ProcessIdentity): boolean {
   if (record.procStartFt !== undefined) return record.procStartFt === process.procStartFt;
-                                                                         
+
   return record.procStart !== undefined && (record.procStart === process.procStart || record.procStart === process.procStartFt);
 }
 
@@ -208,7 +208,7 @@ interface ProbeRequest {records:{pid:number;procStart:string}[];resolve:(states:
 const probeBatches=new Map<number,ProbeRequest[]>();
 const probeDiagnostics:{batches:number;requests:number;nativeQueries:number;nativeDurationMs:number;last?:{at:number;durationMs:number;pidCount:number;outcome:'ok'|'timeout'|'failed';code?:string}}={batches:0,requests:0,nativeQueries:0,nativeDurationMs:0};
 export const processProbeStatus=()=>({...probeDiagnostics,...(probeDiagnostics.last?{last:{...probeDiagnostics.last}}:{})});
-                                  
+
 export function probeProcesses(records:{pid:number;procStart:string}[],timeout=1500):Promise<ProbeState[]>{
   if(!records.length)return Promise.resolve([]);probeDiagnostics.requests++;
   return new Promise((resolve,reject)=>{
@@ -220,7 +220,7 @@ export function probeProcesses(records:{pid:number;procStart:string}[],timeout=1
     });
   });
 }
-                                                
+
 async function probeProcessesNow(records:{pid:number;procStart:string}[],timeout:number):Promise<ProbeState[]>{
   if(!records.length)return[];
   const identities=new Map<number,{generation:string;ticks?:string}>(),missing=new Set<number>();
@@ -233,7 +233,7 @@ async function probeProcessesNow(records:{pid:number;procStart:string}[],timeout
       probeDiagnostics.last={at:Date.now(),durationMs:performance.now()-began,pidCount:pids.length,outcome:'ok'};
     }catch(error){
       const detail=error as {killed?:boolean;code?:string};probeDiagnostics.last={at:Date.now(),durationMs:performance.now()-began,pidCount:pids.length,outcome:detail.killed||detail.code==='ETIMEDOUT'||detail.code==='timeout'?'timeout':'failed',...(typeof detail.code==='string'?{code:detail.code}:{})};
-                                    
+
     }finally{
       probeDiagnostics.nativeQueries++;
       probeDiagnostics.nativeDurationMs+=performance.now()-began;
@@ -313,7 +313,10 @@ export async function codexArguments(found:ProcessIdentity,timeout=10000):Promis
   let args:string[];
   if(process.platform==='win32'){
     args=windowsArguments(await readWindowsProcessArguments(found,remainingTime(deadline,timeout)));
-  }else if(process.platform==='linux')args=readFileSync('/proc/'+found.pid+'/cmdline','utf8').split('\0').filter(Boolean);
+  }else if(process.platform==='linux'){
+    args=readFileSync('/proc/'+found.pid+'/cmdline','utf8').split('\0');
+    if(args.at(-1)==='')args.pop();
+  }
   else return readPsArguments(found,remainingTime(deadline,2000));
   if(!args.length||process.platform!=='win32'&&(await processAncestors(found.pid,1,remainingTime(deadline,2000)))[0]?.startedAt!==found.startedAt)throw new BridgeError('process_identity_unknown','原生 Codex 身份在读取期间改变。');
   return args;
@@ -333,7 +336,7 @@ export function parsePsArguments(stdout:string,found:Pick<ProcessIdentity,'start
   const match=/^\s*([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+([\s\S]+?)\s*$/.exec(stdout);
   if(!match||match[1]!.replace(/\s+/g,' ')!==found.startedAt.replace(/\s+/g,' '))throw new BridgeError('process_identity_unknown','原生 Codex 身份在读取参数时改变。');
   const command=match[2]!,image=found.image;
-                                                     
+
   if(image&&command.startsWith(image)&&(command.length===image.length||/\s/.test(command[image.length]!)))return[image,...windowsArguments(command.slice(image.length))];
   return windowsArguments(command);
 }

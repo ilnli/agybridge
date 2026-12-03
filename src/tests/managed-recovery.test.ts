@@ -164,7 +164,8 @@ test('未知启动结果覆盖陈旧前置失败，非阻塞状态清除用户�
   assert.equal(recoveryUserStep(f.c,incident),'在 AGY/Codex 之外的普通 PowerShell 里运行 agybridge bootstrap');
   incident.state='unknown';
   const unknown=recoveryUserStep(f.x,incident)!;assert.match(unknown,/agybridge status 核对上次启动结果.*不要再次启动或恢复会话/);assert.doesNotMatch(unknown,/bootstrap/);
-  for(const state of ['pending','recovering','ready','exhausted','closed'] as const){incident.state=state;assert.equal(recoveryUserStep(f.x,incident),undefined);}
+  for(const state of ['pending','recovering','ready','closed'] as const){incident.state=state;assert.equal(recoveryUserStep(f.x,incident),undefined);}
+  incident.state='exhausted';assert.match(recoveryUserStep(f.x,incident)!,/独立终端运行 agybridge open codex --member/);
   incident.state='blocked';incident.preconditionCode='launch_profile_missing';incident.configHome='';delete incident.proof.executable;
   const missing=recoveryUserStep(f.x,incident)!;assert.match(missing,/原来的 codex 启动方式/);assert.doesNotMatch(missing,/undefined|~\//);
 });
@@ -212,7 +213,28 @@ test('六次每小时上限跨稳定关闭保留，向后跳时不会返还已�
     const incident=recovery.observe(f.x,pair,f.store.endpoint(f.x.id));recovery.claim(incident);recovery.settled(incident);recovery.ready(f.x.id,true);for(let tick=0;tick<12;tick++){now+=5000;mono+=5000;recovery.ready(f.x.id,true);}
     assert.equal(recovery.get(f.x.id)!.state,'closed');
   }
+  const authorization=recovery.authorize(f.x.id,'稳定关闭后的独立终端打开'),closed=recovery.get(f.x.id)!;assert.ok(authorization);
+  assert.equal(closed.state,'closed');
   now-=300000;const incident=recovery.observe(f.x,pair,f.store.endpoint(f.x.id));assert.throws(()=>recovery.claim(incident),{code:'recovery_rate_limited'});
+  const exhausted=new ManagedRecovery(f.store,()=>now).get(f.x.id)!;
+  assert.equal(exhausted.state,'exhausted');assert.match(exhausted.error!,/一小时内已启动六次/);assert.ok(exhausted.nextAt>now);
+  assert.notEqual(incident.id,closed.id);
+  assert.equal(recovery.claim(incident,undefined,authorization).user,true);
+});
+
+test('三次冷恢复后再次掉线，拒绝第四次并持久显示恢复用尽',async t=>{
+  const f=fixture(t),pair=f.store.pair(f.c.id,f.x.id),recovery=new ManagedRecovery(f.store),incident=recovery.observe(f.c,pair,f.store.endpoint(f.c.id));
+  for(let index=0;index<3;index++){recovery.claim(incident);recovery.settled(incident);}
+  assert.throws(()=>recovery.claim(incident),{code:'recovery_exhausted'});
+  const exhausted=new ManagedRecovery(f.store).get(f.c.id)!;
+  assert.equal(exhausted.state,'exhausted');assert.equal(exhausted.attempts.length,3);assert.equal(recovery.due(exhausted),false);
+  f.store.updatePeer(f.c.id,{owner:'nxbridge',state:'offline',launchFailure:{at:Date.now(),code:'recovery_exhausted',message:exhausted.error!}});
+  const status=await f.broker.dispatch('status',{}) as {peers:{id:string;recovery?:{state:string;error:string;user_step:string}}[]};
+  const view=status.peers.find(peer=>peer.id===f.c.id)?.recovery;
+  assert.ok(view);assert.equal(view.state,'exhausted');assert.match(view.error,/自动恢复已尝试三次/);assert.match(view.user_step,/独立终端运行 agybridge open agy --member/);
+  const {formatGlobalStatus}=await import('../integration/mcp/presentation.js'),text=formatGlobalStatus(status);
+  assert.match(text,/后台 AGY 已停止自动恢复/);assert.match(text,/自动恢复已尝试三次/);assert.ok(text.includes(view.user_step));
+  assert.equal(text.split('agybridge open agy --member').length,2);assert.doesNotMatch(text,/启动失败/);
 });
 
 test('接管归还不改托管归属，活窗口不因期限归还，后台死亡可解除远程接管',async t=>{

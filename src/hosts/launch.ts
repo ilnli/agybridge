@@ -6,7 +6,7 @@ import {sameDirectory} from '../shared/files.js';
 import {managedRemoteAuthentication,managedRuntimes,runtimeFor} from './managed-runtimes.js';
 import { connectAppServer } from './codex/adapter.js';
 import { codexServerVersion } from './codex/codex-client-identity.js';
-import {BridgeError} from '../shared/errors.js';
+import {BridgeError,describeError} from '../shared/errors.js';
 import {type Host} from '../types.js';
 import { selectHostLaunch, spawnSelectedHost, type HostLaunch } from './host-launch.js';
 import type { TargetSelector } from '../broker/pairing/admin-target.js';
@@ -14,6 +14,9 @@ import { processIdentity, liveProcess } from '../process/process.js';
 import { externalTerminalOrigin } from './user-origin.js';
 import { randomUUID } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
+import {restartCodexClient} from './codex/codex-restart-client.js';
+import type {CodexOpenRestart} from './codex/codex-open.js';
+import type {CodexRuntimeRoute} from './codex/codex-lineage.js';
 
 interface LaunchSelection { mode:'native'|'remote';endpoint?:string;tokenEnv?:string }
 const commands=new Set(['agents','exec','e','review','app-server','remote-control','app','mcp','plugin','login','logout','features','queue','completion','sandbox','debug','apply','a','cloud','update','doctor','archive','delete','unarchive','migrate-rollouts','migrate-nfs-db','exec-server','help']);
@@ -79,7 +82,7 @@ export async function launchCodex(args:string[]):Promise<number>{
       target=await brokerCall<any>('hosting.resolve',{session_id:sessionId,home:launchProfile.configHome,loaded_only:true});
     }}catch(error){process.stderr.write('agybridge：后台会话归属暂无法核验，使用官方恢复：'+String(error)+'\n');}
     if(target?.unavailable)throw new BridgeError('background_retiring',target.unavailable);
-    if(target?.endpoint){if(target.member_id&&target.owner==='nxbridge')return openPartner('codex',{peer_id:target.member_id},args);endpoint=target.endpoint;}
+    if(target?.endpoint){if(target.member_id&&target.owner==='nxbridge')return openPartner('codex',{peer_id:target.member_id,session_id:sessionId},args);endpoint=target.endpoint;}
   }
   if(!endpoint)return interactive('codex',args,undefined,{launch:launchProfile});
   const launch=selected.endpoint?args:['--remote',endpoint,...args];
@@ -95,9 +98,32 @@ export async function launchCodex(args:string[]):Promise<number>{
   }
 }
 
+export async function preparePartnerOpen(host:Host,options:TargetSelector&{interrupt?:boolean},controller:{pid:number;procStart:string},home=bridgeHome()):Promise<any>{
+  const origin=await externalTerminalOrigin(),request_id=randomUUID();
+  const request=(selector:TargetSelector,refused?:CodexRuntimeRoute)=>brokerCall<any>('open',{...selector,host,interrupt:options.interrupt??false,request_id,terminal_origin:origin,controller,
+    ...(refused?{hook_restart_refused:refused}:{})},{home,timeout:40000});
+  let result=await request(options);
+  if(host!=='codex'||!result.hookRestart)return result;
+  const refresh=result.hookRestart as CodexOpenRestart,target={peer_id:refresh.peer_id,pair_id:refresh.pair_id,session_id:refresh.session_id};
+  process.stderr.write('agybridge：先按原会话重启后台 Codex，加载新的 hooks 信任（会话和历史保留）…\n');
+  let refused=false;
+  try{
+    const result=await restartCodexClient({...target,expected_runtime:refresh.runtime,preserve_pause:true},home);
+    if(result.restarted===false){refused=true;process.stderr.write('agybridge：'+result.text+'\n');}
+  }
+  catch(error){
+    if((error as {restartPhase?:string})?.restartPhase!=='before_stop')throw error;
+    refused=true;process.stderr.write('agybridge：'+describeError(error)+'\n');
+  }
+  try{result=await request(target,refused?refresh.runtime:undefined);}
+  catch(error){if((error as {code?:string})?.code==='session_changed')throw new BridgeError('session_changed','后台 Codex 刚换了运行时，请重新运行同一条命令。');throw error;}
+  if(result.hookRestart)throw new BridgeError('hooks_restart_required',result.notice);
+  return result;
+}
+
 export async function openPartner(host:Host,options:TargetSelector&{interrupt?:boolean}={},codexArgs?:string[]):Promise<number>{
   const controller=await processIdentity(process.pid);
-  const {peer,endpoint,handoffId,leaseId,notice,modelProfile,configHome}=await brokerCall<any>('open',{...options,host,interrupt:options.interrupt??false,request_id:randomUUID(),terminal_origin:await externalTerminalOrigin(),controller:{pid:controller.pid,procStart:controller.startedAt}},{timeout:40000});
+  const {peer,endpoint,handoffId,leaseId,notice,modelProfile,configHome}=await preparePartnerOpen(host,options,{pid:controller.pid,procStart:controller.startedAt});
   if(!peer.sessionId)throw new BridgeError('partner_starting','搭档尚未就绪。');
   let spawned=false;
   const claim=async(child:ChildProcess)=>{

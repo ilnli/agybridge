@@ -63,6 +63,8 @@ test('重复准备保留稳定入口及未变文件，清理废弃文件而不�
   const f=fixture(t),root=await preparePlugins(f.home),target=path.join(root,'plugins','codex'),bridge=path.join(target,'bridge.cjs'),old=new Date('2000-01-01T00:00:00Z');
   utimesSync(bridge,old,old);const before=statSync(bridge).mtimeMs;writeFileSync(path.join(target,'obsolete.js'),'已废弃','utf8');
   await preparePlugins(f.home);assert.equal(statSync(bridge).mtimeMs,before);assert.equal(existsSync(path.join(target,'obsolete.js')),false);assert.ok(existsSync(path.join(target,'.mcp.json')));
+  const server=readJson<any>(path.join(target,'.mcp.json')).mcpServers.agy;
+  for(const name of ['AGYBRIDGE_PROCESS_REGISTRY','AGYBRIDGE_TEST_SCOPE']){assert.ok(server.env_vars.includes(name),'原生 MCP 必须转交测试归属变量');assert.equal(server.env?.[name],undefined,'插件只声明变量名，不固化本次测试路径或范围');}
 });
 
 test('嵌套来源清单在安装与卸载中使用同一归属判定',async t=>{
@@ -120,7 +122,7 @@ test('插件文件未变仍提示原生待信任状态，已信任和元数据�
   const config=readFileSync(path.join(f.codex,'config.toml'),'utf8');f.trust('trusted');
   const trusted=await setup({home:f.home},f.services) as any;assert.deepEqual(trusted.next,autonomousNext);assert.match(trusted.notice,/不需要任何操作/);assert.equal(readFileSync(path.join(f.codex,'config.toml'),'utf8'),config);
   f.trust(undefined);writeFileSync(path.join(f.cache('codex'),'bridge.cjs'),'隔离旧内容','utf8');
-  const unknown=await setup({home:f.home},f.services) as any;assert.equal(unknown.reloadRequired.codex,true);assert.ok(unknown.next.some((value:string)=>value.includes('如果 /hooks')));assert.ok(!unknown.next.some((value:string)=>value.includes('/reload-plugins')));
+  const unknown=await setup({home:f.home},f.services) as any;assert.equal(unknown.reloadRequired.codex,true);assert.ok(unknown.next.some((value:string)=>value.startsWith('先做这一步：')&&value.includes('显示内容已变更')));assert.ok(!unknown.next.some((value:string)=>value.includes('/reload-plugins')));
 });
 
 test('插件更新按当前存活的 Codex 根会话给出确切重启或恢复命令，已结束会话不提示',async t=>{
@@ -131,8 +133,47 @@ test('插件更新按当前存活的 Codex 根会话给出确切重启或恢复�
   writeFileSync(path.join(f.cache('codex'),'bridge.cjs'),'待更新的原插件','utf8');
   const updated=await setup({home:f.home},f.services) as any,text=updated.next.join('\n');
   assert.match(text,/agybridge restart codex --member owned/);assert.match(text,/codex resume user-session/);assert.doesNotMatch(text,/gone-session|child-session|off-session|<成员ID>|下一轮会自动恢复/);
+  assert.match(text,/你自己开的 Codex 窗口：(先信任 hooks，再)?把每个窗口退出后恢复原会话，否则 hook 会一直报“plugin contents changed; hook approval required”/);
   status={peers:[],endpoints:[]};writeFileSync(path.join(f.cache('codex'),'bridge.cjs'),'再次更新的原插件','utf8');
   const empty=await setup({home:f.home},f.services) as any;assert.equal(empty.next.some((value:string)=>/restart codex|codex resume/.test(value)),false);
+});
+
+test('新协调器会自动刷新时，后台 Codex 不再列手动命令；用户窗口仍逐个列出，已信任时不要求先信任',async t=>{
+  const f=fixture(t);await setup({home:f.home},f.services);
+  const peers=[{id:'owned',host:'codex',name:'后台搭档',owner:'nxbridge',kind:'root',sessionId:'owned-session'},{id:'user',host:'codex',name:'用户窗口',owner:'user',kind:'root',sessionId:'user-session'}];
+  const status={peers,endpoints:peers.map(peer=>({peerId:peer.id,active:true})),capabilities:{codexHookAutoRefresh:true}};
+  f.services.broker=async(method)=>{if(method==='status')return status as any;throw Object.assign(Error('隔离 broker 不存在'),{code:'ENOENT'});};
+  for(const trust of ['modified','trusted'] as const){
+    f.trust(trust);writeFileSync(path.join(f.cache('codex'),'bridge.cjs'),'自动刷新前的原插件 '+trust,'utf8');
+    const updated=await setup({home:f.home},f.services) as any,text=updated.next.join('\n');
+    assert.equal(updated.reloadRequired.codex,true,trust);
+    assert.match(text,/agybridge 后台的 Codex：.*agybridge 会在它们空闲时自动按原会话重启，不用操作/,trust);
+    assert.doesNotMatch(text,/agybridge restart codex --member owned/,trust);
+    assert.match(text,/「用户窗口」：退出后运行 codex resume user-session/,trust);
+    if(trust==='trusted'){assert.doesNotMatch(text,/先信任 hooks|先做这一步/);assert.match(text,/你自己开的 Codex 窗口：把每个窗口退出后恢复原会话/);}
+    else{assert.match(text,/先做这一步：/);assert.match(text,/信任 hooks 后，agybridge 会在它们空闲时自动按原会话重启/);assert.match(text,/先信任 hooks，再把每个窗口退出后恢复原会话/);}
+  }
+
+  delete (status.capabilities as any).codexHookAutoRefresh;f.trust('trusted');writeFileSync(path.join(f.cache('codex'),'bridge.cjs'),'旧协调器下的原插件','utf8');
+  const manual=(await setup({home:f.home},f.services) as any).next.join('\n');
+  assert.match(manual,/agybridge restart codex --member owned/);assert.doesNotMatch(manual,/自动按原会话重启/);
+
+  (status.capabilities as any).codexHookAutoRefresh=false;(status.endpoints[1] as any).configHome=f.codex;writeFileSync(path.join(f.cache('codex'),'bridge.cjs'),'未启动独立后台时的原插件','utf8');
+  const bootstrap=(await setup({home:f.home},f.services) as any).next.join('\n');
+  assert.match(bootstrap,/独立后台还没启动，没法自动重启：先在普通 PowerShell 运行一次 agybridge bootstrap/);assert.doesNotMatch(bootstrap,/--member owned/);
+  assert.match(bootstrap,/「用户窗口」：退出后运行 .*CODEX_HOME='[^']+' ?;? ?codex resume user-session/);
+});
+
+test('协调器交接失败不会把安装留在“没装完”状态：恢复标记照常清除，下次更新照常进行',async t=>{
+  const f=fixture(t);await setup({home:f.home},f.services);
+  const stateFile=path.join(f.home,'setup-state.json'),pending=()=>readJson<{pendingSetup?:unknown}>(stateFile).pendingSetup!==undefined;
+
+  for(const note of ['交接失败','失败后再次更新']){
+    writeFileSync(path.join(f.cache('codex'),'bridge.cjs'),'恢复标记检查 '+note,'utf8');
+    f.services.broker=async()=>{throw Object.assign(Error('交接失败'),{code:'EPERM'});};
+    await setup({home:f.home},f.services);
+    assert.equal(pending(),false,note);
+  }
 });
 
 test('安装预检拒绝 Node、命名空间、市场和命令冲突，检查失败不写安装目录',async t=>{

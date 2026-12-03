@@ -10,7 +10,7 @@ import {describeError} from '../../shared/errors.js';
 import { inspectInstallation, installedCacheStatus } from '../../install/installation.js';
 import { providerRetryInfo } from '../../broker/health/turn-health.js';
 import { activeRuntime, inspectRuntime } from '../../install/runtime-install.js';
-import { launchStatus } from '../../hosts/host-launch.js';
+import { launchStatus, selectHostLaunch } from '../../hosts/host-launch.js';
 import { loopbackProxyNames, persistentEnvironment } from '../../process/environment.js';
 import { profileState } from '../../hosts/launch-profiles.js';
 import {readJson} from '../../shared/files.js';
@@ -22,7 +22,8 @@ import { auditOwnedProcesses } from '../../process/process-audit.js';
 import { managedRuntimes, managedRuntimeState } from '../../hosts/managed-runtimes.js';
 import { backgroundState } from '../../hosts/background-state.js';
 import { inspectCodexRegistration } from '../../hosts/codex/codex-registration.js';
-import { hookTrustMessage } from '../../hosts/codex/codex-hook-trust.js';
+import { hookTrustMessage, configHookTrustMessage, hookRefreshMessage, userWindowReloadText } from '../../hosts/codex/codex-hook-trust.js';
+import { hookRefreshUnavailableMessage, mcpCleanupMessage } from '../../hosts/codex/codex-hook-text.js';
 import type { TargetSelector } from '../../broker/pairing/admin-target.js';
 import { brokerOutageState, brokerOutageDiagnostic } from '../../broker/broker-outage.js';
 import { windowsHelperStatus } from '../../process/windows/windows-hook-identity.js';
@@ -65,7 +66,8 @@ export async function diagnoseCurrent(selector:TargetSelector,home=bridgeHome())
   if(context.codex?.configHome){
     let client;
     try{
-      client=await configClient({...loadConfig(home),codexHome:context.codex.configHome},home);
+      const config={...loadConfig(home),codexHome:context.codex.configHome};
+      client=await configClient(config,home,selectHostLaunch('codex',config,{home,cwd:context.codex.cwd,configHome:context.codex.configHome}));
       const hooks=await client.request('hooks/list',{cwds:[context.codex.cwd]},{timeout:5000});
       result.hooks=(hooks.data??[]).flatMap((row:any)=>row.hooks??[]).filter((hook:any)=>hook.pluginId==='agybridge@agybridge-local').map((hook:any)=>({event:hook.eventName,enabled:hook.enabled,trust:hook.trustStatus}));
     }catch(error){result.hooks={error:describeError(error)};}finally{await client?.close();}
@@ -94,7 +96,10 @@ export async function diagnose(home=bridgeHome()):Promise<Record<string,unknown>
   result.processes=await auditOwnedProcesses(home);
   result.holderScope='持有者核验只覆盖本安装已登记的窗口和后台；未加载 agybridge 插件或使用其他配置目录的进程不在观察范围内。';
   const native=managedRuntimes(home).map(record=>record.value),persistent=persistentEnvironment();
-  result.managedRuntimes=await Promise.all(native.map(async value=>({...value,ownership:'本安装的启动记录',dedicatedProof:value.dedicated===true?'启动时已核验，停止前仍需重新核验':'尚未核验独占性',processState:await managedRuntimeState(home,value)})));
+  result.managedRuntimes=await Promise.all(native.map(async value=>{
+    const {launchEnvironment,...summary}=value;
+    return{...summary,ownership:'本安装的启动记录',dedicatedProof:value.dedicated===true?'启动时已核验，停止前仍需重新核验':'尚未核验独占性',processState:await managedRuntimeState(home,value)};
+  }));
   result.background=backgroundState(home)??null;
   const receipts=['broker','codex-app-server','agy-acp'].flatMap(role=>{
     const file=path.join(home,'run','launch-'+role+'.json');
@@ -113,6 +118,11 @@ export async function diagnose(home=bridgeHome()):Promise<Record<string,unknown>
     ['bridge',async()=>{
       const [s,identity]=await Promise.all([brokerCall('status',{}, {home,start:false}),brokerCall('ping',{}, {home,start:false})]),current=activeRuntime(home);
       result.retirements=s.capabilities?.retirements??[];const integrationIssues=(s.capabilities?.integrationIssues??s.integrationIssues??[]).map((issue:any)=>{
+        if(issue.scope==='config'&&issue.code==='hooks_trust_required'&&issue.config_home)
+          return{...issue,message:[configHookTrustMessage(issue.config_home,true),userWindowReloadText(issue.user_windows??[])].filter(Boolean).join('\n')};
+        if(issue.code==='mcp_cleanup_incomplete'&&Array.isArray(issue.processes)&&issue.processes.length)return{...issue,message:mcpCleanupMessage(issue.processes,true)};
+        if(issue.code==='hooks_refresh_unavailable'&&issue.file)return{...issue,message:hookRefreshUnavailableMessage(issue.reason==='attempts_invalid'?'attempts_invalid':'records_invalid',issue.file,true,issue.archive_key)};
+        if(issue.code==='hooks_refresh_pending')return{...issue,message:hookRefreshMessage(issue.state??'waiting_idle',issue.retry_command??'',true,issue.blocker,issue.error)};
         const peer=s.peers.find((peer:any)=>peer.id===issue.peerId);
         return peer&&(issue.code==='hooks_trust_required'||issue.code==='hooks_restart_required')?{...issue,message:hookTrustMessage(peer,issue.code,true)}:issue;
       });

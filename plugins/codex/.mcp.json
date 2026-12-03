@@ -4,7 +4,9 @@
       "command": "node",
       "env_vars": [
         "CODEX_HOME",
-        "AGYBRIDGE_HOME"
+        "AGYBRIDGE_HOME",
+        "AGYBRIDGE_PROCESS_REGISTRY",
+        "AGYBRIDGE_TEST_SCOPE"
       ],
       "args": [
         "${CODEX_PLUGIN_ROOT}/bridge.cjs",

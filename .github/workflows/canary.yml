@@ -36,7 +36,7 @@ jobs:
           - name: macOS, latest Codex
             os: macos-latest
             codex: latest
-            files: dist/native-tests/codex.test.js dist/native-tests/session-hosting.test.js dist/native-tests/isolation-options.test.js dist/native-tests/managed-isolation.test.js dist/native-tests/codex-client-identity.test.js dist/native-tests/daemon-wake-probe.test.js dist/native-tests/daemon-codex.test.js
+            files: dist/native-tests/codex.test.js dist/native-tests/session-hosting.test.js dist/native-tests/isolation-options.test.js dist/native-tests/managed-isolation.test.js dist/native-tests/codex-client-identity.test.js dist/native-tests/daemon-wake-probe.test.js dist/native-tests/daemon-codex.test.js dist/native-tests/codex-hook-trust.test.js dist/native-tests/codex-hook-refresh.test.js
           - name: macOS, oldest supported Codex
             os: macos-latest
             codex: 0.164.0
