@@ -17,6 +17,9 @@
         "send_message": {
           "eager": true
         },
+        "consult_partner": {
+          "eager": true
+        },
         "receive_messages": {
           "eager": true
         },

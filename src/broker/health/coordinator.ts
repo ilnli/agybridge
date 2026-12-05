@@ -110,7 +110,7 @@ export class BrokerHealthCoordinator {
 
   probeRuntime(peer:Peer,fresh=false):Promise<RuntimeAvailability>{
       this.hooks.requireEnabled(peer);
-      const endpoint=this.runtimeEndpoint(peer.id),key=JSON.stringify([peer.sessionId,peer.owner,endpoint]),cached=this.runtimeProbes.get(peer.id);
+      const endpoint=(peer.host==='agy'&&peer.slotOf?this.runtimeEndpoint(peer.slotOf):undefined)??this.runtimeEndpoint(peer.id),key=JSON.stringify([peer.sessionId,peer.owner,endpoint]),cached=this.runtimeProbes.get(peer.id);
       if(cached&&cached.key===key&&Date.now()-cached.at<2000&&!fresh)return cached.work;
       const priorFailure=this.failedRuntimeProbes.get(peer.id);
       if(priorFailure&&priorFailure.scope===codexProbeScope(peer,endpoint))priorFailure.retryAt=Date.now()+5000;
@@ -292,8 +292,9 @@ export class BrokerHealthCoordinator {
       if(!this.hooks.enabled(peer.id))return;
       const endpoint=this.environment.store.endpoint(peer.id);
       if(peer.host==='agy'){
-        const acp=this.environment.adapters.agy.healthOf(peer.id);
-        return acp??this.services.foregroundHealth.get(peer);
+        const target=peer.slotOf?this.environment.store.getPeer(peer.slotOf)??peer:peer;
+        const acp=this.environment.adapters.agy.healthOf(target.id);
+        return acp??this.services.foregroundHealth.get(target);
       }
       const health=endpoint?.mode==='app-server'&&peer.sessionId?this.services.health.get(endpoint.address,peer.sessionId):this.services.foregroundHealth.get(peer);
       return this.modelRequestHealth(peer,endpoint,health);

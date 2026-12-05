@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "mcp_agybridge_codex_.*|invoke_subagent|send_message|run_workflow",
+        "matcher": "mcp_agybridge_codex_.*|invoke_subagent|send_message|run_workflow|exit_plan_mode|enter_plan_mode",
         "hooks": [
           {
             "type": "command",
@@ -28,7 +28,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "mcp_agybridge_codex_.*|invoke_subagent|run_workflow",
+        "matcher": "mcp_agybridge_codex_.*|invoke_subagent|run_workflow|exit_plan_mode|enter_plan_mode",
         "hooks": [
           {
             "type": "command",

@@ -36,10 +36,11 @@ export async function pairCommand(args:string[]):Promise<void>{
   }
   const inventory=await brokerCall<Inventory>('pair.inventory'),pick=(flag:string)=>{const index=args.indexOf(flag);return index<0?undefined:args[index+1];};
   const resolve=(host:Host,selector:string)=>resolvePairMember(inventory,host,selector);
-  const agy=pick('--agy'),codex=pick('--codex');
+  const agy=pick('--agy'),codex=pick('--codex'),role=pick('--role');
+  if(role&&role!=='plan'&&role!=='execute')throw new BridgeError('invalid_arguments','--role 只能是 plan 或 execute。');
   if(agy||codex){
-    if(!agy||!codex)throw new BridgeError('invalid_arguments','用法：agybridge pair --agy <窗口编号、成员ID或会话ID> --codex <窗口编号、成员ID或会话ID> [--replace]。');
-    const a=resolve('agy',agy),x=resolve('codex',codex),result=await brokerCall<PairResult&{restored_members?:{host:Host;name:string}[]}>('pair',{agy:a,codex:x,replace:args.includes('--replace')},{mutation:true,timeout:90000});
+    if(!agy||!codex)throw new BridgeError('invalid_arguments','用法：agybridge pair --agy <窗口编号、成员ID或会话ID> --codex <窗口编号、成员ID或会话ID> [--role plan|execute] [--replace]。');
+    const a=resolve('agy',agy),x=resolve('codex',codex),result=await brokerCall<PairResult&{restored_members?:{host:Host;name:string}[]}>('pair',{agy:a,codex:x,...(role?{role}:{}),replace:args.includes('--replace')},{mutation:true,timeout:90000});
     const pending=startupPending(result);if(pending){stdout.write('配对已完成'+pending);return;}
     stdout.write(result.restored_members?.length?'配对已完成，'+result.restored_members.map(member=>`之前的后台 ${hostLabel(member.host)}「${member.name}」会在后台接着原来的会话运行`).join('；')+'。\n':'配对已完成。\n');return;
   }

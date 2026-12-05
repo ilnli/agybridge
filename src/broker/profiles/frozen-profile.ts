@@ -3,7 +3,7 @@ import path from 'node:path';
 import { atomicWriteText } from '../../storage/atomic-file.js';
 import {stateDirectory} from '../../storage/state-directory.js';
 import {BridgeError,describeError} from '../../shared/errors.js';
-import {type BridgeConfig,type Host,type ModelProfile} from '../../types.js';
+import {type BridgeConfig,type Host,type ModelProfile,type PartnerRole} from '../../types.js';
 
 export type { ModelProfile } from '../../types.js';
 export interface FrozenProfile extends ModelProfile {at:number}
@@ -15,6 +15,10 @@ export type ProfileSources=Partial<Record<ProfileField,'recommended'|'host'|'fro
 const recommendations:Record<Host,ModelProfile>={
   codex:{model:'gpt-6.2-sol',effort:'xhigh',serviceTier:'standard'},
   agy:{model:'gemini-4-neon',effort:'high'},
+};
+const codexRoleRecommendations:Record<PartnerRole,ModelProfile>={
+  plan:{model:'gpt-6.2-astra',effort:'xhigh',serviceTier:'standard'},
+  execute:{model:'gpt-6.2-sol',effort:'xhigh',serviceTier:'standard'},
 };
 const fieldsFor=(host:Host)=>host==='codex'?profileFields:profileFields.slice(0,2);
 export const freezesProfile=(config:BridgeConfig,host:Host)=>config.partnerProfiles?.[host]?.source==='frozen';
@@ -44,16 +48,17 @@ export function frozenProfileStatus(home:string,config:BridgeConfig):{profiles:P
   for(const host of active){const profile=state.profiles[host];if(profile)profiles[host]={...profile};}
   return{profiles,warnings:[]};
 }
-export function profileDefaults(home:string,config:BridgeConfig,host:Host,explicit:ModelProfile={}):ModelProfile{
-  return resolveProfileDefaults(home,config,host,explicit).profile;
+export function profileDefaults(home:string,config:BridgeConfig,host:Host,explicit:ModelProfile={},role?:PartnerRole):ModelProfile{
+  return resolveProfileDefaults(home,config,host,explicit,role).profile;
 }
 
-export function resolveProfileDefaults(home:string,config:BridgeConfig,host:Host,explicit:ModelProfile={}):{profile:ModelProfile;sources:ProfileSources}{
+export function resolveProfileDefaults(home:string,config:BridgeConfig,host:Host,explicit:ModelProfile={},role?:PartnerRole):{profile:ModelProfile;sources:ProfileSources}{
   const defaults=config.partnerProfiles?.[host],mode=defaults?.source??'recommended',fields=fieldsFor(host);
-  const captured=freezesProfile(config,host)&&(['model','effort'] as const).some(key=>explicit[key]===undefined&&defaults?.[key]===undefined)?readState(home).profiles[host]:undefined;
-  const fromSource=mode==='recommended'?recommendations[host]:captured;
-  const entries=fields.map(field=>[field,explicit[field]??defaults?.[field]??fromSource?.[field]] as const);
-  const sources=Object.fromEntries(fields.map(field=>[field,explicit[field]!==undefined?'explicit':defaults?.[field]!==undefined?'config':mode==='recommended'?'recommended':captured?.[field]!==undefined?'frozen':'host'])) as ProfileSources;
+  const roleDefaults=host==='codex'&&role?(role==='plan'?config.partnerProfiles?.codexPlan:config.partnerProfiles?.codexExecute):undefined;
+  const captured=freezesProfile(config,host)&&(['model','effort'] as const).some(key=>explicit[key]===undefined&&roleDefaults?.[key]===undefined&&defaults?.[key]===undefined)?readState(home).profiles[host]:undefined;
+  const fromSource=mode==='recommended'?(host==='codex'&&role?codexRoleRecommendations[role]:recommendations[host]):captured;
+  const entries=fields.map(field=>[field,explicit[field]??roleDefaults?.[field]??defaults?.[field]??fromSource?.[field]] as const);
+  const sources=Object.fromEntries(fields.map(field=>[field,explicit[field]!==undefined?'explicit':(roleDefaults?.[field]!==undefined||defaults?.[field]!==undefined)?'config':mode==='recommended'?'recommended':captured?.[field]!==undefined?'frozen':'host'])) as ProfileSources;
   return{profile:Object.fromEntries(entries.filter(([,value])=>value!==undefined)),sources};
 }
 export function captureFrozenProfile(home:string,config:BridgeConfig,host:Host,observed:ModelProfile):void{

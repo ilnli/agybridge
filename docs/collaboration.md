@@ -9,7 +9,23 @@ AGY and Codex are equal peer partners and coworkers. Neither is the other's suba
 | You are | How to reach your partner |
 |---|---|
 | **Codex** | `agy.send_message` sends a message, `agy.status` shows partner state + shared `artifacts_dir` / `scratch_dir`, `agy.receive_messages` picks up pending messages, `agy.ask` / `agy.answer_question` handle partner questions. |
-| **AGY** | `codex.send_message` sends a message, `codex.wait_partner` arms background wake in AGY foreground TUI (`Stop` hook also guards against forgetting it on `reply_expected: true`), `codex.status` shows partner state + own `artifacts_dir` / `scratch_dir`, `codex.receive_messages` picks up pending messages, `codex.ask` / `codex.answer_question` handle partner questions. |
+| **AGY** | `codex.consult_partner` sends read-only planning consultations (safe in Plan Mode), `codex.send_message` sends execution/general messages, `codex.wait_partner` arms background wake in AGY foreground TUI (`Stop` and `PreToolUse(exit_plan_mode)` hooks guard against forgetting replies), `codex.status` shows partner state + orchestrator slots + own `artifacts_dir` / `scratch_dir`, `codex.receive_messages` picks up pending messages, `codex.ask` / `codex.answer_question` handle partner questions. |
+
+## AGY Orchestrator Mode & Codex Native Subagents
+
+When AGY runs in **Orchestrator** (Plan + Execute dual-phase) mode, `agybridge` supports two configurable topologies (`collaboration.orchestrator_mode`) plus native Codex subagent delegation (`collaboration.codex_subagents`):
+
+1. **`dual` mode (default)**:
+   - Maintains two isolated Codex pairs for one AGY Orchestrator conversation:
+     - **`plan` Codex** (`partners.codex.plan`, default `gpt-6.2-astra` `xhigh`, `sandbox = "read-only"`): consults read-only during AGY Plan Mode via `codex.consult_partner` (or phase-routed `send_message`). Cannot edit files or execute mutating commands.
+     - **`execute` Codex** (`partners.codex.execute`, default `gpt-6.2-sol` `xhigh`): handles implementation, refactoring, and test execution after AGY calls `exit_plan_mode`.
+   - Zero-copy handoff: `execute` Codex messages can expand `nxref:msg:<plan_reply_id>` from the `plan` slot and read shared plan Artifacts directly from `artifacts_dir`.
+   - `PreToolUse(exit_plan_mode)` guard: prevents AGY from prematurely exiting Plan Mode while a `reply_expected` Codex consultation is still unanswered or unread.
+2. **`single` mode (`collaboration.orchestrator_mode = "single"`)**:
+   - Keeps one shared Codex pair across both Plan and Execute phases (preserving Codex prompt cache), while tagging every AGY message with `agy_phase: "plan" | "execute"` and `phase_guidance` so Codex remains strictly read-only during planning.
+3. **Codex Native Subagents (`collaboration.codex_subagents = "enabled" | "host"`, default `"enabled"`)**:
+   - Managed background Codex instances automatically launch with native multi-agent flags (`features.multi_agent=true`, `features.multi_agent_v2=true`), allowing Root Codex (in either `dual` or `single` mode) to delegate parallel backend/test/research slices via `spawn_agent`.
+   - Subagents report strictly back to their parent Root Codex (`agy.*` tools are refused for subagents, and grandchildren are disallowed); Root Codex synthesizes results and communicates with AGY.
 
 ## Host & Model Profiles
 

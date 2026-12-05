@@ -31,8 +31,28 @@ import { CODEX_HOOK_TOOL, McpHook } from '../hooks/mcp-hook.js';
 
 export const WAIT_PARTNER_TOOL={
   name:'wait_partner',
-  description:'Background listener for AGY foreground TUI: parks until Codex sends a reply or runtime alert, then wakes this AGY window with the message payload. Call after send_message when expecting a reply; never poll status or sleep in a loop.',
+  description:'Background listener for AGY foreground TUI: parks until Codex sends a reply or runtime alert, then wakes this AGY window with the message payload. Call after send_message or consult_partner when expecting a reply; never poll status or sleep in a loop.',
   inputSchema:{type:'object' as const,properties:{timeout_ms:{type:'integer',minimum:0,maximum:3600000,description:'optional timeout in ms; omit or 0 to wait indefinitely until a reply arrives'}},additionalProperties:false},
+  annotations:{readOnlyHint:true,openWorldHint:false},
+  _meta:{'antigravity/alwaysLoad':true},
+};
+
+const AGY_PARTNER_ROLE_PROP={
+  type:'string',
+  enum:['auto','plan','execute'],
+  description:'AGY Orchestrator partner slot selector (dual mode): auto (phase default), plan (read-only planning Codex), or execute (execution Codex)',
+} as const;
+
+const AGY_PHASE_PROP={
+  type:'string',
+  enum:['plan','execute'],
+  description:'explicit AGY Orchestrator phase override: plan (read-only consultation) or execute (implementation)',
+} as const;
+
+export const CONSULT_PARTNER_TOOL={
+  name:'consult_partner',
+  description:'Read-only planning and architecture consultation with Codex (safe in Plan Mode). Routes to the plan Codex partner in dual orchestrator mode (or attaches a plan-phase read-only envelope in single mode); call wait_partner right after when reply_expected is true.',
+  inputSchema:{type:'object' as const,properties:{message:{type:'string'},reply_expected:{type:'boolean',description:'defaults to true so Codex reviews and replies before exit_plan_mode'},in_reply_to:{type:'string',description:'id of the partner msg this one answers or follows up on; omit for a new topic'},partner_role:AGY_PARTNER_ROLE_PROP},required:['message'],additionalProperties:false},
   annotations:{readOnlyHint:true,openWorldHint:false},
   _meta:{'antigravity/alwaysLoad':true},
 };
@@ -49,12 +69,21 @@ export const MESSAGE_TOOLS=[
   {name:'select_partner',description:'commit user\'s explicit partner choice only; never choose yourself. pass selection_id + key (choose), or action: create/adopt/wait/unpair/cancel. create may include model + effort for new owned partner',inputSchema:{type:'object' as const,properties:{selection_id:{type:'string'},key:{type:'string'},action:{type:'string',enum:['choose','create','adopt','wait','unpair','cancel']},model:{type:'string'},effort:{anyOf:[{type:'string'},{type:'number',minimum:0}]}},required:['selection_id'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}},
 ];
 
-const ALWAYS_LOAD_AGY=new Set(['send_message','wait_partner','receive_messages','status','ask','answer_question','choose_partner','select_partner']);
+const ALWAYS_LOAD_AGY=new Set(['send_message','consult_partner','wait_partner','receive_messages','status','ask','answer_question','choose_partner','select_partner']);
+
+function agyToolWithOrchestratorArgs<T extends {name:string;inputSchema:{type:'object';properties:Record<string,unknown>;required?:readonly string[];additionalProperties?:boolean}}>(tool:T):T{
+  const extra:Record<string,unknown>={};
+  if(['send_message','ask','status','receive_messages','partner_profile','choose_partner'].includes(tool.name))extra.partner_role=AGY_PARTNER_ROLE_PROP;
+  if(['send_message','ask','status'].includes(tool.name))extra.phase=AGY_PHASE_PROP;
+  if(!Object.keys(extra).length)return tool;
+  return{...tool,inputSchema:{...tool.inputSchema,properties:{...tool.inputSchema.properties,...extra}}};
+}
 
 function agyTools(){
-  return [...MESSAGE_TOOLS,WAIT_PARTNER_TOOL,ASK_TOOL,ANSWER_TOOL,CONFIGURATION_TOOL,CHECKPOINT_TOOL].map(tool=>
-    ALWAYS_LOAD_AGY.has(tool.name)?{...tool,_meta:{...('_meta'in tool?(tool as {_meta?:Record<string,unknown>})._meta:{}),'antigravity/alwaysLoad':true}}:tool,
-  );
+  return [...MESSAGE_TOOLS,CONSULT_PARTNER_TOOL,WAIT_PARTNER_TOOL,ASK_TOOL,ANSWER_TOOL,CONFIGURATION_TOOL,CHECKPOINT_TOOL].map(raw=>{
+    const tool=agyToolWithOrchestratorArgs(raw as {name:string;inputSchema:{type:'object';properties:Record<string,unknown>;required?:readonly string[];additionalProperties?:boolean}});
+    return ALWAYS_LOAD_AGY.has(tool.name)?{...tool,_meta:{...('_meta'in tool?(tool as {_meta?:Record<string,unknown>})._meta:{}),'antigravity/alwaysLoad':true}}:tool;
+  });
 }
 
 export function codexIdentity(meta:Record<string,unknown>,cwd=process.cwd(),runtime:{pid:number;procStart:string;appServer?:boolean;managedDaemon?:boolean}={pid:process.ppid,procStart:''}):{actor:Actor;registration:RegisterInput}{
@@ -177,13 +206,14 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
         }
       }
       let value:unknown;
+      const agyRoleArg=z.enum(['auto','plan','execute']),agyPhaseArg=z.enum(['plan','execute']);
       switch(request.params.name){
         case'set_enabled':{const args=z.object({target:z.enum(['self','partner']),enabled:z.boolean(),user_requested:z.literal(true)}).strict().parse(request.params.arguments);value=await brokerCall('member.switch',{actor,...args},{mutation:true});if(args.target==='self'&&args.enabled)locallyDisabled=false;break;}
         case'read_messages':value=await brokerCall('messages.read',{actor,...readMessagesSchema.parse(request.params.arguments)});break;
         case'checkpoint':value=await brokerCall('checkpoint',{actor,input:request.params.arguments},{mutation:true});break;
         case'recover_partner':{const input=recoverPartnerSchema.parse(request.params.arguments??{});value=await brokerCall('partner.recover',{actor,...input},{mutation:input.action==='retry'||input.action==='recycle',timeout:input.action==='recycle'?75000:45000});break;}
         case'config':value=await brokerCall('config.model',{actor,input:request.params.arguments},{mutation:true});break;
-        case'ask':{const args=codexAskSchema.parse(request.params.arguments);value=await brokerCall('question.create',{actor,...args},{mutation:true});break;}
+        case'ask':{const args=(host==='agy'?codexAskSchema.extend({partner_role:agyRoleArg.optional(),phase:agyPhaseArg.optional()}).strict():codexAskSchema).parse(request.params.arguments);value=await brokerCall('question.create',{actor,...args},{mutation:true});break;}
         case'answer_question':{value=await brokerCall('question.answer',{actor,input:request.params.arguments},{mutation:true});break;}
         case'wait_partner':{
           if(host!=='agy')throw new BridgeError('unknown_tool','wait_partner 仅供 AGY 前台窗口使用。');
@@ -191,15 +221,22 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
           value=await brokerCall('agy.wait',{actor,...args},{timeout:0,signal:extra.signal});
           break;
         }
-        case'send_message':{const args=z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional()}).strict().parse(request.params.arguments);value=await brokerCall('send',{actor,...args},{mutation:true});value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});break;}
-        case'choose_partner':{z.object({}).strict().parse(request.params.arguments??{});value=await brokerCall('pair.code',{actor},{mutation:true});value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});break;}
+        case'consult_partner':{
+          if(host!=='agy')throw new BridgeError('unknown_tool','consult_partner 仅供 AGY 会话使用。');
+          const args=z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional(),partner_role:agyRoleArg.optional()}).strict().parse(request.params.arguments);
+          value=await brokerCall('send',{actor,message:args.message,...(args.in_reply_to?{in_reply_to:args.in_reply_to}:{}),reply_expected:args.reply_expected??true,agy_phase:'plan',partner_role:args.partner_role??'plan'},{mutation:true});
+          value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});
+          break;
+        }
+        case'send_message':{const args=(host==='agy'?z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional(),partner_role:agyRoleArg.optional(),phase:agyPhaseArg.optional()}):z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional()})).strict().parse(request.params.arguments);value=await brokerCall('send',{actor,...args},{mutation:true});value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});break;}
+        case'choose_partner':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional()}):z.object({})).strict().parse(request.params.arguments??{});value=await brokerCall('pair.code',{actor,...args},{mutation:true});value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});break;}
         case'select_partner':{const args=z.object({selection_id:z.string(),key:z.string().optional(),action:z.enum(['choose','create','adopt','wait','unpair','cancel']).optional(),...modelProfileSchema.shape}).strict().parse(request.params.arguments);value=await brokerCall('pair.selection.commit',{actor,...args},{mutation:true});break;}
-        case'partner_profile':{const args=modelProfileSchema.extend({action:partnerProfileAction,change_id:z.string().uuid().optional()}).strict().parse(request.params.arguments??{});value=await brokerCall('partner.profile',{actor,...args},{mutation:args.action!=='get'});break;}
-        case'status':z.object({}).strict().parse(request.params.arguments??{});value=await brokerCall('status',{actor,model_view:true});break;
-        case'receive_messages':z.object({}).strict().parse(request.params.arguments??{});value=await brokerCall('receive',actor,{mutation:true});break;
+        case'partner_profile':{const args=(host==='agy'?modelProfileSchema.extend({action:partnerProfileAction,change_id:z.string().uuid().optional(),partner_role:agyRoleArg.optional()}):modelProfileSchema.extend({action:partnerProfileAction,change_id:z.string().uuid().optional()})).strict().parse(request.params.arguments??{});value=await brokerCall('partner.profile',{actor,...args},{mutation:args.action!=='get'});break;}
+        case'status':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional(),phase:agyPhaseArg.optional()}):z.object({})).strict().parse(request.params.arguments??{});value=await brokerCall('status',{actor,model_view:true,...args});break;}
+        case'receive_messages':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional()}):z.object({})).strict().parse(request.params.arguments??{}) as {partner_role?:z.infer<typeof agyRoleArg>};value=await brokerCall('receive',args.partner_role?{actor,partner_role:args.partner_role}:actor,{mutation:true});break;}
         default:throw new BridgeError('unknown_tool','未知的搭档工具。');
       }
-      if(['status','send_message','checkpoint'].includes(request.params.name)){
+      if(['status','send_message','consult_partner','checkpoint'].includes(request.params.name)){
         const metadata=host==='codex'?request.params._meta?.['x-codex-turn-metadata'] as {turn_id?:unknown}|undefined:undefined;
         const hint=await brokerCall<Record<string,unknown>>('messages.pending-hint',{...actor,hint_deadline:Date.now()+450,...(typeof metadata?.turn_id==='string'?{turnId:metadata.turn_id}:{})},{timeout:500}).catch(error=>{process.stderr.write('agybridge pending hint: '+String(error)+'\n');return{};});
         if(Object.keys(hint).length&&value&&typeof value==='object')value={...value,...hint};

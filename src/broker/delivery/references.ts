@@ -42,18 +42,31 @@ export class References {
       let value:string|undefined;
       if(ref[1]==='agent'){
         const id=ref[2]!;
-        value=this.store.setting<string>(`ref:agent:${peer.id}:${id}`);
+        const ownerId=peer.host==='agy'?this.store.agyRootId(peer.id):peer.id;
+        value=this.store.setting<string>(`ref:agent:${ownerId}:${id}`);
         if(value===undefined&&peer.host==='agy'){
-          const endpoint=this.store.endpoint(peer.id);
-          const file=endpoint?.nativeSession?.transcriptPath??(peer.sessionId?agyTranscriptPath(endpoint?.configHome??agyHome(),peer.sessionId):undefined);
+          const rootPeer=this.store.peer(ownerId);
+          const endpoint=this.store.endpoint(ownerId);
+          const file=endpoint?.nativeSession?.transcriptPath??(rootPeer.sessionId?agyTranscriptPath(endpoint?.configHome??agyHome(),rootPeer.sessionId):undefined);
           if(file)value=readAgySubagentFromTranscript(file,id);
-          if(value!==undefined)this.capture(peer,id,value);
+          if(value!==undefined)this.capture(rootPeer,id,value);
         }
       }
       else{
-        const pair=this.store.pairFor(peer.id);let source:Message|undefined;
+        let source:Message|undefined;
         try{source=this.store.message(ref[2]!);}catch(error){if(!(error instanceof BridgeError)||error.code!=='message_missing')throw error;}
-        if(pair&&source&&source.pairId===pair.id&&(pair.agy===peer.id||pair.codex===peer.id))value=this.message(source);
+        if(source){
+          if(peer.host==='agy'){
+            const matched=this.store.agyFamilyPeers(peer.id).some(member=>{
+              const pair=this.store.pairFor(member.id);
+              return pair&&source!.pairId===pair.id&&pair.agy===member.id;
+            });
+            if(matched)value=this.message(source);
+          }else{
+            const pair=this.store.pairFor(peer.id);
+            if(pair&&source.pairId===pair.id&&(pair.agy===peer.id||pair.codex===peer.id))value=this.message(source);
+          }
+        }
       }
       if(value===undefined)throw new BridgeError('ref_missing','nxref 不存在，或不属于当前会话及配对。');
       append(`[nxref ${key}]\n`);append(this.expand(peer,value,next));append('\n[/nxref]');offset=match.index+'nxref:'.length+token.length;

@@ -11,11 +11,12 @@ export const READ_MESSAGES_TOOL={name:'read_messages',description:"re-read pair 
                                     
 export function readMessages(store:Store,peer:Peer,input:unknown){
   const {message_ids}=readMessagesSchema.parse(input),references=new References(store),messages=[],unavailable:string[]=[];
+  const familyIds=peer.host==='agy'?new Set(store.agyFamilyPeers(peer.id).map(member=>member.id)):new Set([peer.id]);
   for(const id of message_ids){
     try{
       const message=store.message(id),pair=store.pairById(message.pairId);
-      if(!pair||pair[peer.host]!==peer.id||message.from!==peer.id&&message.to!==peer.id){unavailable.push(id);continue;}
-      messages.push({message_id:id,pair_id:pair.id,from:modelPeerName(store.peer(message.from)),to:modelPeerName(store.peer(message.to)),direction:message.from===peer.id?'outgoing':'incoming',message:references.message(message),state:message.state,created_at:new Date(message.createdAt).toISOString(),...(message.inReplyTo?{in_reply_to:message.inReplyTo}:{})});
+      if(!pair||!familyIds.has(pair[peer.host])||(!familyIds.has(message.from)&&!familyIds.has(message.to))){unavailable.push(id);continue;}
+      messages.push({message_id:id,pair_id:pair.id,...(pair.role?{partner_role:pair.role}:{}),from:modelPeerName(store.peer(message.from)),to:modelPeerName(store.peer(message.to)),direction:familyIds.has(message.from)?'outgoing':'incoming',message:references.message(message),state:message.state,created_at:new Date(message.createdAt).toISOString(),...(message.agyPhase?{agy_phase:message.agyPhase}:{}),...(message.inReplyTo?{in_reply_to:message.inReplyTo}:{})});
     }catch(error){
       if(!(error instanceof BridgeError)||!['message_missing','ref_missing'].includes(error.code))throw error;
       unavailable.push(id);

@@ -3,7 +3,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Store } from '../../storage/store.js';
 import {BridgeError,describeError} from '../../shared/errors.js';
-import {otherHost,type Actor,type BridgeConfig,type Host,type Peer} from '../../types.js';
+import {otherHost,type Actor,type BridgeConfig,type Host,type OrchestratorPhase,type PartnerRoleSelector,type Peer} from '../../types.js';
 import { candidateDescription, candidateLabel } from './pair-presentation.js';
 import { pairLossView, restorableOwnedPartner, refreshRestoreObservations, partnerConfigHome } from './pair-restore.js';
 import { daemonCandidateNotice, daemonDelivery } from '../delivery/delivery-guidance.js';
@@ -14,7 +14,7 @@ import { nativeDeliveryWait } from '../delivery/delivery-guidance.js';
 import { recordManagedAdoption } from '../recovery/takeover.js';
 import { hostingRecord, hostingStatus, writeHosting } from '../recovery/session-hosting.js';
 
-export interface SendIntent {actor:Actor;message:string;in_reply_to?:string;auto_reply_to?:string;auto_reply_text?:string;reply_expected?:boolean}
+export interface SendIntent {actor:Actor;message:string;in_reply_to?:string;auto_reply_to?:string;auto_reply_text?:string;reply_expected?:boolean;agy_phase?:OrchestratorPhase;partner_role?:PartnerRoleSelector}
 export interface PairCandidate {
   key:string;member_id:string;host:Host;session_id:string|null;name:string;cwd:string;
   kind:Peer['kind'];owner:Peer['owner'];state:Peer['state'];observed_at:number;activity_at:number|null;
@@ -46,6 +46,10 @@ export class PairSelections {
     const row=statement(this.db,'SELECT data FROM pair_selections WHERE id=?').get(id);
     if(!row)throw new BridgeError('selection_expired','选择已失效，请重新发送消息获取候选。');
     return JSON.parse(row.data as string);
+  }
+  selectionPeerId(id:string):string|undefined{
+    const row=statement(this.db,'SELECT peer_id FROM pair_selections WHERE id=?').get(id);
+    return typeof row?.peer_id==='string'?row.peer_id:undefined;
   }
   hostingResult(actor:Actor,id:string,result:unknown):unknown{
     const selection=this.get(id),peer=this.store.resolve(actor);
@@ -247,7 +251,7 @@ export class PairSelections {
       if(action==='create'){
         if(config.implicit==='never')throw new BridgeError('partner_missing','隐式创建已关闭。');
         const provisional=this.provisional(s);
-        target=provisional&&choice.model===undefined&&choice.effort===undefined?provisional:this.store.placeholder(otherHost(peer.host),peer.cwd);
+        target=provisional&&choice.model===undefined&&choice.effort===undefined?provisional:this.store.placeholder(otherHost(peer.host),peer.cwd,peer.orchestratorRole);
       }else{
         const candidate=s.candidates.find(c=>c.key===choice.key);
         if(!candidate)throw new BridgeError('selection_expired','候选标识无效。');
@@ -275,7 +279,7 @@ export class PairSelections {
   private complete(s:Selection,peer:Peer,target:Peer,send:(intent:SendIntent)=>unknown,source:string):unknown{
     const loss=pairLossView(this.store,peer),former=loss?.id===s.lossId&&loss?.partner_id===target.id;
     const old=s.currentPairId?this.store.pairFor(peer.id):undefined,changes=old?settleChangedPair(this.store,old,peer.id):undefined;
-    const pair=former?this.store.restorePair(loss!.pair_id):this.store.pair(peer.host==='agy'?peer.id:target.id,peer.host==='codex'?peer.id:target.id,!!old);
+    const pair=former?this.store.restorePair(loss!.pair_id):this.store.pair(peer.host==='agy'?peer.id:target.id,peer.host==='codex'?peer.id:target.id,!!old,peer.orchestratorRole??target.orchestratorRole);
     if(this.store.setting<{peerId:string}>('implicitPartner:'+peer.id)?.peerId===target.id)this.store.setSetting('implicitPartner:'+peer.id,null);
     authorizeDaemonWake(this.store,pair,source==='code in target window'?'code':'selection');
     const result=s.draft?send(s.draft):{};

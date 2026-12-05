@@ -8,7 +8,7 @@ import { pairLossKey, recordPairLoss, type PairLossCause } from '../broker/pairi
 import {BridgeError} from '../shared/errors.js';
 import type {CodexNativeWorkBlocker} from '../shared/codex-native-work.js';
 import {DEFAULT_RETENTION} from '../config/defaults.js';
-import {type Actor,type ContextChangeReason,type ContextRotation,type RetentionConfig,type DeliveryState,type Endpoint,type Host,type Message,type Pair,type Peer,type RegisterInput} from '../types.js';
+import {type Actor,type ContextChangeReason,type ContextRotation,type RetentionConfig,type DeliveryState,type Endpoint,type Host,type Message,type OrchestratorPhase,type Pair,type PartnerRole,type Peer,type RegisterInput,type WindowIdentity} from '../types.js';
 import { pruneHistory } from './retention.js';
 import {sameDirectory} from '../shared/files.js';
 import { liveProcess } from '../process/process.js';
@@ -28,13 +28,13 @@ type Row = Record<string, unknown>;
 export type MessageFacts=Pick<Message,'id'|'pairId'|'from'|'to'|'state'|'createdAt'|'updatedAt'|'inReplyTo'|'replyExpected'>;
 export type PendingMessageFacts=Pick<Message,'id'|'pairId'|'to'|'attempts'>;
 const factsFrom=(row:Row):MessageFacts=>({id:row.id as string,pairId:row.pair_id as string,from:row.sender as string,to:row.recipient as string,state:row.state as Message['state'],createdAt:row.created_at as number,updatedAt:row.updated_at as number,inReplyTo:(row.original_reply_to??row.in_reply_to) as string|null,replyExpected:row.reply_expected===1});
-const pairFrom = (row: Row): Pair => ({ id: row.id as string, agy: row.agy as string, codex: row.codex as string, paused: !!row.paused, archived: !!row.archived, createdAt: row.created_at as number });
-const messageColumns=['id','pair_id','sender','recipient','in_reply_to','original_reply_to','reply_source','reply_expected','via','call_id','state','created_at','updated_at','evidence','error','attempts'];
+const pairFrom = (row: Row): Pair => ({ id: row.id as string, agy: row.agy as string, codex: row.codex as string, ...(row.role?{role:row.role as PartnerRole}:{}), paused: !!row.paused, archived: !!row.archived, createdAt: row.created_at as number });
+const messageColumns=['id','pair_id','sender','recipient','in_reply_to','original_reply_to','reply_source','reply_expected','agy_phase','via','call_id','state','created_at','updated_at','evidence','error','attempts'];
 const bodyProjection=(prefix:string)=>messageColumns.map(column=>prefix+column).concat('CAST('+prefix+'body AS BLOB) AS body').join(',');
 const messageFields=bodyProjection(''),joinedMessageFields=bodyProjection('m.');
 
 const sqliteText=(value:unknown):string=>{const bytes=value as Uint8Array;return Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength).toString('utf8');};
-const messageFrom = (r: Row): Message => ({ id:r.id as string,pairId:r.pair_id as string,from:r.sender as string,to:r.recipient as string,body:sqliteText(r.body),inReplyTo:(r.original_reply_to??r.in_reply_to) as string|null,...(r.reply_source?{replySource:r.reply_source as Message['replySource']}:{}),replyExpected:r.reply_expected===1,via:r.via as string|null,callId:r.call_id as string,state:r.state as DeliveryState,createdAt:r.created_at as number,updatedAt:r.updated_at as number,evidence:r.evidence as string|null,error:r.error as string|null,attempts:r.attempts as number });
+const messageFrom = (r: Row): Message => ({ id:r.id as string,pairId:r.pair_id as string,from:r.sender as string,to:r.recipient as string,body:sqliteText(r.body),inReplyTo:(r.original_reply_to??r.in_reply_to) as string|null,...(r.reply_source?{replySource:r.reply_source as Message['replySource']}:{}),replyExpected:r.reply_expected===1,...(r.agy_phase?{agyPhase:r.agy_phase as OrchestratorPhase}:{}),via:r.via as string|null,callId:r.call_id as string,state:r.state as DeliveryState,createdAt:r.created_at as number,updatedAt:r.updated_at as number,evidence:r.evidence as string|null,error:r.error as string|null,attempts:r.attempts as number });
 
 export class Store {
   readonly faults=new FaultBoundary((type,data)=>this.event(type,data));
@@ -263,6 +263,19 @@ export class Store {
     for(const message of messages)if(message.state==='sending')this.transition(message.id,'unknown','目标对话切换，传输结果待核对');
     this.selections.invalidate(peerId);this.onRotation?.(rotation);this.event('context.rotated',rotation);
     if(pair)statement(this.db,'INSERT INTO context_notices(id,pair_id,recipient,data) VALUES(?,?,?,?)').run(rotation.id,pair.id,pair[peer.host==='agy'?'codex':'agy'],JSON.stringify(rotation));
+    if(peer.host==='agy'&&!peer.slotOf){
+      for(const slot of this.slotPeers(peer.id)){
+        const oldSlotBinding=this.bindings.current(slot.id);
+        const role=slot.orchestratorRole??'plan';
+        const nextSessionId=`${current.sessionId}#${role}`;
+        this.updatePeer(slot.id,{sessionId:nextSessionId});
+        if(oldSlotBinding){
+          const identity:WindowIdentity={host:'agy',configHome:current.configHome,pid:current.pid,procStart:current.procStart,threadId:nextSessionId};
+          this.bindings.activate(identity,slot.id,nextSessionId,reason);
+          this.rotateContext(slot.id,oldSlotBinding,reason);
+        }
+      }
+    }
   }
   saveEndpoint(endpoint: Endpoint): void { statement(this.db,'INSERT INTO endpoints(peer_id,epoch,data) VALUES(?,?,?) ON CONFLICT(peer_id,epoch) DO UPDATE SET data=excluded.data').run(endpoint.peerId,endpoint.epoch,JSON.stringify(endpoint)); }
   endpoints(peerId?: string): Endpoint[] { return (peerId?statement(this.db,'SELECT * FROM endpoints WHERE peer_id=?').all(peerId):statement(this.db,'SELECT * FROM endpoints').all()).flatMap(row=>{const endpoint=this.decode<Endpoint>('endpoint',row.peer_id+':'+row.epoch,String(row.data));return endpoint?[endpoint]:[];}); }
@@ -280,7 +293,72 @@ export class Store {
     return candidates[0];
   }
   deactivate(peerId: string, epoch?: string): void { for(const ep of this.endpoints(peerId))if(!epoch||ep.epoch===epoch)this.saveEndpoint({...ep,active:false}); }
-  placeholder(host: Host, cwd: string): Peer { return this.savePeer({id:randomUUID(),host,sessionId:null,cwd,name:`agybridge · ${host} 搭档`,kind:'root',parentId:null,owner:'nxbridge',state:'starting',permission:'unknown',updatedAt:Date.now()}); }
+  placeholder(host: Host, cwd: string, role?: PartnerRole): Peer { return this.savePeer({id:randomUUID(),host,sessionId:null,cwd,name:role?`agybridge · ${host} (${role}) 搭档`:`agybridge · ${host} 搭档`,kind:'root',parentId:null,owner:'nxbridge',state:'starting',permission:'unknown',...(role?{orchestratorRole:role}:{}),updatedAt:Date.now()}); }
+  agyRootId(peerId:string):string{const peer=this.getPeer(peerId);return peer?.slotOf??peerId;}
+  slotPeers(rootPeerId:string):Peer[]{return this.peers().filter(p=>p.host==='agy'&&p.slotOf===rootPeerId);}
+  agyFamilyPeers(peerId:string):Peer[]{const root=this.peer(this.agyRootId(peerId));return[root,...this.slotPeers(root.id)];}
+  ensureAgySlot(rootPeer:Peer,rootActor:Actor,role:PartnerRole):{peer:Peer;actor:Actor}{
+    if(role==='execute')return{peer:rootPeer,actor:rootActor};
+    return this.transaction(()=>{
+      const currentRoot=this.peer(this.agyRootId(rootPeer.id));
+      const rootSessionId=currentRoot.sessionId??rootActor.sessionId;
+      const slotSessionId=`${rootSessionId}#${role}`;
+      const existing=this.slotPeers(currentRoot.id).find(p=>p.orchestratorRole===role);
+      const slotPeer=this.savePeer({
+        ...(existing??{id:randomUUID()}),
+        host:'agy',
+        sessionId:slotSessionId,
+        cwd:currentRoot.cwd,
+        name:role==='plan'?'AGY (Plan)':'AGY (Execute)',
+        kind:'root',
+        parentId:null,
+        owner:'user',
+        state:currentRoot.state,
+        permission:currentRoot.permission,
+        enabled:currentRoot.enabled,
+        ...(currentRoot.model!==undefined?{model:currentRoot.model}:{}),
+        ...(currentRoot.effort!==undefined?{effort:currentRoot.effort}:{}),
+        rootPeerId:currentRoot.id,
+        slotOf:currentRoot.id,
+        orchestratorRole:role,
+        updatedAt:Date.now(),
+      });
+      const rootBinding=this.bindings.current(currentRoot.id);
+      if(rootBinding){
+        const identity:WindowIdentity={host:'agy',configHome:rootBinding.configHome,pid:rootBinding.pid,procStart:rootBinding.procStart,threadId:slotSessionId};
+        const existingBinding=this.bindings.current(slotPeer.id);
+        if(!existingBinding||existingBinding.key!==windowKey(identity)||existingBinding.sessionId!==slotSessionId||existingBinding.transitioning){
+          this.bindings.activate(identity,slotPeer.id,slotSessionId,'orchestrator_slot');
+          if(existingBinding&&existingBinding.sessionId!==slotSessionId)this.rotateContext(slotPeer.id,existingBinding,'switch');
+        }else{
+          this.bindings.save({...existingBinding,observedAt:Date.now(),transitioning:false});
+        }
+      }
+      const rootEndpoint=this.endpoint(currentRoot.id);
+      const slotBinding=this.bindings.current(slotPeer.id);
+      if(rootEndpoint){
+        const slotEpoch=`${rootEndpoint.epoch}#${role}`;
+        for(const ep of this.endpoints(slotPeer.id))if(ep.active&&ep.epoch!==slotEpoch)this.deactivate(slotPeer.id,ep.epoch);
+        const mirrored:Endpoint={
+          ...rootEndpoint,
+          peerId:slotPeer.id,
+          epoch:slotEpoch,
+          pid:null,
+          procStart:null,
+          ...(slotBinding?{bindingEpoch:slotBinding.epoch}:{}),
+          seenAt:Date.now(),
+          active:true,
+        };
+        delete mirrored.native;
+        delete mirrored.bridge;
+        this.saveEndpoint(mirrored);
+      }
+      if(this.setting('replyContract:'+currentRoot.id)&&!this.setting('replyContract:'+slotPeer.id))this.adoptReplyContract(slotPeer.id,'mcp');
+      const {binding:_rootActorBinding,...restActor}=rootActor;
+      const slotActor:Actor={...restActor,memberId:slotPeer.id,sessionId:slotSessionId,...(slotBinding?{binding:{key:slotBinding.key,epoch:slotBinding.epoch}}:{})};
+      return{peer:this.peer(slotPeer.id),actor:slotActor};
+    });
+  }
   adopt(id: string, input: RegisterInput, provisionalId?:string): Peer {
     return this.transaction(()=>{
       const target=this.peer(id);
@@ -298,7 +376,10 @@ export class Store {
         for(const endpoint of this.endpoints(existing.id))this.saveEndpoint({...endpoint,peerId:id});
         for(const current of this.bindings.all())if(current.peerId===existing.id)this.bindings.save({...current,peerId:id});
         statement(this.db,'UPDATE session_lineage SET peer_id=? WHERE peer_id=?').run(id,existing.id);
-        for(const child of this.peers())if(child.rootPeerId===existing.id)this.updatePeer(child.id,{rootPeerId:id});
+        for(const child of this.peers()){
+          if(child.slotOf===existing.id)this.updatePeer(child.id,{slotOf:id,rootPeerId:id});
+          else if(child.rootPeerId===existing.id)this.updatePeer(child.id,{rootPeerId:id});
+        }
         forgetPeerRecovery(this.db,existing.id,id);
         statement(this.db,'DELETE FROM endpoints WHERE peer_id=?').run(existing.id);
         statement(this.db,'DELETE FROM peers WHERE id=?').run(existing.id);
@@ -318,7 +399,7 @@ export class Store {
     if(selector)return this.pairFor(selector)??this.pairs().find(p=>p.id===selector);
     const pairs=this.pairs();if(pairs.length>1)throw new BridgeError('pair_selector_required','有多组配对，请明确指定配对或窗口。');return pairs[0];
   }
-  pair(agy: string,codex: string,replace=false): Pair {
+  pair(agy: string,codex: string,replace=false,role?:PartnerRole): Pair {
     const {pair,detachedAgy}=this.transaction(()=>{
       const a=this.peer(agy),x=this.peer(codex);
       if(a.host!=='agy'||x.host!=='codex'||!['root','fork'].includes(a.kind)||!['root','fork'].includes(x.kind))throw new BridgeError('invalid_pair','只能配对 AGY 与 Codex 的独立主会话。');
@@ -326,8 +407,9 @@ export class Store {
       if(old.length===1&&old[0]!.agy===agy&&old[0]!.codex===codex)return{pair:old[0]!,detachedAgy:[] as string[]};
       if(old.length&&!replace)throw new BridgeError('pair_exists','所选窗口已有搭档；替换必须由人显式指定 --replace。');
       for(const p of old)statement(this.db,'UPDATE pairs SET archived=1,archived_at=? WHERE id=?').run(Date.now(),p.id);
-      const created:Pair={id:randomUUID(),agy,codex,paused:false,archived:false,createdAt:Date.now()};
-      statement(this.db,'INSERT INTO pairs(id,agy,codex,created_at) VALUES(?,?,?,?)').run(created.id,agy,codex,created.createdAt);
+      const effectiveRole=role??a.orchestratorRole??x.orchestratorRole;
+      const created:Pair={id:randomUUID(),agy,codex,...(effectiveRole?{role:effectiveRole}:{}),paused:false,archived:false,createdAt:Date.now()};
+      statement(this.db,'INSERT INTO pairs(id,agy,codex,created_at,role) VALUES(?,?,?,?,?)').run(created.id,agy,codex,created.createdAt,effectiveRole??null);
       for(const id of [agy,codex])this.setSetting(pairLossKey(id),null);
       this.selections.invalidate(agy);this.selections.invalidate(codex);
       this.event('pair.created',created,[created.agy,created.codex]);
@@ -357,12 +439,19 @@ export class Store {
     if(restoredAgy)this.onPairChange?.(restoredAgy,true);
     return restored;
   }
-  candidates(host: Host,cwd: string): Peer[] {return this.peers().filter(p=>p.enabled!==false&&p.host===host&&(p.sessionId||this.endpoint(p.id)?.pendingContext)&&!this.pairFor(p.id)&&['root','fork'].includes(p.kind)&&['ready','busy','needsHuman','paused'].includes(p.state)&&!this.bindings.current(p.id)?.transitioning&&sameDirectory(p.cwd,cwd));}
+  candidates(host: Host,cwd: string): Peer[] {return this.peers().filter(p=>p.enabled!==false&&!p.slotOf&&p.host===host&&(p.sessionId||this.endpoint(p.id)?.pendingContext)&&!this.pairFor(p.id)&&['root','fork'].includes(p.kind)&&['ready','busy','needsHuman','paused'].includes(p.state)&&!this.bindings.current(p.id)?.transitioning&&sameDirectory(p.cwd,cwd));}
   endContext(actor:Actor,reason:ContextChangeReason='unknown'):boolean{
     const peer=this.resolve(actor),binding=peer&&this.bindings.current(peer.id);
     if(!peer||peer.sessionId!==actor.sessionId)return false;
     if(binding)this.bindings.save({...binding,transitioning:true,transitionReason:reason!=='unknown'?reason:binding.transitionReason??reason,observedAt:Date.now()});
     this.selections.invalidate(peer.id);this.onContextEnd?.(peer.id);
+    if(peer.host==='agy'&&!peer.slotOf){
+      for(const slot of this.slotPeers(peer.id)){
+        const slotBinding=this.bindings.current(slot.id);
+        if(slotBinding)this.bindings.save({...slotBinding,transitioning:true,transitionReason:reason!=='unknown'?reason:slotBinding.transitionReason??reason,observedAt:Date.now()});
+        this.selections.invalidate(slot.id);this.onContextEnd?.(slot.id);
+      }
+    }
     return true;
   }
   contextNotices(peerId:string):ContextRotation[]{const pair=this.pairFor(peerId);return pair?statement(this.db,'SELECT data FROM context_notices WHERE recipient=? AND pair_id=? AND acknowledged=0 ORDER BY rowid').all(peerId,pair.id).map(r=>JSON.parse(r.data as string)):[];}
@@ -373,7 +462,7 @@ export class Store {
     if(changed)this.event('context.notice.admitted',{noticeId:id,peerId,state:'unknown'});return changed;
   }
 
-  accept(pair: Pair, sender: Peer, body: string, callId: string, inReplyTo?: string, via?: string,replySource:'explicit'|'auto'='explicit',replyExpected=false): Message {
+  accept(pair: Pair, sender: Peer, body: string, callId: string, inReplyTo?: string, via?: string,replySource:'explicit'|'auto'='explicit',replyExpected=false,agyPhase?:OrchestratorPhase): Message {
     return this.transaction(()=>{
       const previous=statement(this.db,'SELECT '+messageFields+' FROM messages WHERE sender=? AND call_id=?').get(sender.id,callId);
       if(previous){const m=messageFrom(previous);if(m.pairId!==pair.id||m.body!==body||m.inReplyTo!==(inReplyTo??null)||!!m.replyExpected!==replyExpected)throw new BridgeError('idempotency_conflict','同一次工具调用不能改变配对、消息正文或回复约定。');return m;}
@@ -383,10 +472,10 @@ export class Store {
       if(this.pairFor(sender.id)?.id!==pair.id)throw new BridgeError('unpaired','原配对已解除，不能向旧搭档发送。');
       if(inReplyTo){const original=this.message(inReplyTo);if(original.pairId!==pair.id||original.from!==to||original.to!==sender.id)throw new BridgeError('invalid_reply','回复关联必须指向当前搭档发来的消息。');}
       const id=randomUUID(),now=Date.now();
-      statement(this.db,'INSERT INTO messages(id,pair_id,sender,recipient,body,in_reply_to,via,call_id,state,created_at,updated_at,reply_expected) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,pair.id,sender.id,to,body,inReplyTo??null,via??null,callId,'accepted',now,now,replyExpected?1:0);
+      statement(this.db,'INSERT INTO messages(id,pair_id,sender,recipient,body,in_reply_to,via,call_id,state,created_at,updated_at,reply_expected,agy_phase) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,pair.id,sender.id,to,body,inReplyTo??null,via??null,callId,'accepted',now,now,replyExpected?1:0,agyPhase??null);
       if(inReplyTo)statement(this.db,'UPDATE messages SET reply_source=? WHERE id=?').run(replySource,id);
       if(inReplyTo)this.transition(inReplyTo,'responded','搭档明确关联回复');
-      this.event('message.accepted',{messageId:id,pairId:pair.id,from:sender.id,to},[sender.id,to]);return this.message(id);
+      this.event('message.accepted',{messageId:id,pairId:pair.id,from:sender.id,to,...(agyPhase?{agyPhase}:{})},[sender.id,to]);return this.message(id);
     });
   }
   message(id: string): Message {const r=statement(this.db,'SELECT '+messageFields+' FROM messages WHERE id=?').get(id);if(!r)throw new BridgeError('message_missing','消息不存在。');return messageFrom(r);}

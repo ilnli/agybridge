@@ -16,7 +16,7 @@ export async function partnerProfileCommand(args:string[]):Promise<unknown>{
       const field=flag==='--model'?'model':flag==='--effort'?'effort':'serviceTier';
       if(field==='serviceTier'&&host!=='codex')throw new BridgeError('invalid_arguments','--service-tier 仅用于 Codex。');
       if(profile[field]!==undefined)throw new BridgeError('invalid_arguments','参数不能重复：'+flag);profile[field]=value;}
-    else if(['--pair','--member','--session'].includes(flag))target.push(flag,value);
+    else if(['--pair','--member','--session','--role'].includes(flag))target.push(flag,value);
     else throw new BridgeError('invalid_arguments','未知参数：'+flag);
   }
   if(reset&&Object.keys(profile).length)throw new BridgeError('invalid_arguments','--reset 不能与 --model、--effort 或 --service-tier 同用。');

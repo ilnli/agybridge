@@ -10,6 +10,9 @@
 - **前台自动唤醒 + 双向后台托管**：
   - 在 **AGY 前台窗口**发信后通过 `codex.wait_partner` 在后台挂起监听，Codex 完成任务回信时**自动唤醒空闲中的 AGY 窗口并注入完整回复**，无需轮询。
   - 同目录没有对方窗口时自动按需拉起后台搭档（后台专用 Codex App Server，或基于 **`agy acp --stdio`** 的后台 AGY 会话），严格遵循源会话权限边界（非 `bypass` 会话遇到审批自动转 `needsHuman`），需要人工查看或介入时随时用 `agybridge open codex` 或 `agybridge open agy` 在前台打开原会话；同时兼容 Antigravity CLI 与 Antigravity 2.0 IDE 会话存储目录。
+- **AGY Orchestrator 双阶段编排 + Codex 原生子代理协作**：
+  - 针对 AGY Orchestrator（Plan + Execute 双阶段模式）提供 `collaboration.orchestrator_mode = "dual" | "single"` 两种可配置模式：默认 `dual` 为同一 AGY 会话按需维护独立的 **只读 `plan` Codex**（默认 `gpt-6.2-astra` `xhigh` + 原生 `read-only` 沙箱）与 **`execute` Codex**（默认 `gpt-6.2-sol` `xhigh`），并通过只读工具 `codex.consult_partner`、`exit_plan_mode` 守卫与跨槽位 `nxref:msg:<id>` 实现规划到执行的零拷贝交接；`single` 则复用单个 Codex 搭档（保留 Prompt Cache）并附带 `agy_phase` 只读规划信封。
+  - 托管后台 Codex 默认开启原生多代理开关（`collaboration.codex_subagents = "enabled"`），允许主 Codex 在不改动 1:1 桥接拓扑的前提下通过 `spawn_agent` 并行拉起内部子代理分担独立切片。
 - **消息可靠、断线可恢复**：每条消息与问答均记录在本机 SQLite WAL 持久账本中，送达证据如实反馈，结果不明（`unknown`）的消息绝不盲目重发；后台搭档意外退出后按原会话自动恢复，关键状态文件均经 `fsync` 落盘后原子替换。
 - **非侵入、数据隔离**：通过两家官方的插件、生命周期 hooks 和 MCP 标准协议接入，不修改 CLI 本身，不改动你的模型、沙箱和审批策略，也不安装系统常驻服务。所有运行数据隔离保存在 `~/.agybridge`（`AGYBRIDGE_HOME`）。
 
@@ -63,10 +66,10 @@ node publish/agybridge.mjs setup
 |---|---|
 | `agybridge status` | 查看当前配对、双方状态与消息计数 |
 | `agybridge doctor` | 检查双端 CLI、插件、hooks 信任与本机协调器状态 |
-| `agybridge pair` | 查看可配对窗口、历史后台搭档，或手动指定配对 |
+| `agybridge pair [--role plan\|execute]` | 查看可配对窗口、历史后台搭档，或手动指定配对（含 Orchestrator `plan`/`execute` 槽位） |
 | `agybridge open codex` / `agybridge open agy` | 在前台临时接管后台运行的 Codex 或 AGY 会话 |
 | `agybridge adopt codex` / `release codex` | 将 Codex 会话转交后台托管，或交还用户窗口 |
-| `agybridge partner-profile codex\|agy` | 查看或修改后台搭档使用的模型与推理强度 |
+| `agybridge partner-profile codex\|agy [--role plan\|execute]` | 查看或修改后台搭档（或指定 `plan`/`execute` 槽位）的模型与推理强度 |
 | `agybridge pause` / `resume` / `unpair` | 暂停、恢复或解除当前配对 |
 | `agybridge restart codex` | 在后台 Codex 空闲时平滑重启运行时（超时可用 `--result <请求ID>` 查询结果） |
 | `agybridge watch` | 实时查看双方消息流与结构化问答 |

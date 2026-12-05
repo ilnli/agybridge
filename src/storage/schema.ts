@@ -37,9 +37,11 @@ export function initializeSchema(db: DatabaseSync): void {
     db.exec(                          embeddedSource("sql", `DELETE FROM settings WHERE key GLOB 'ownedNative:*'`));
     db.exec(                          embeddedSource("sql", `DROP TABLE IF EXISTS owned_processes`));
     column('pairs', 'archived_at', 'INTEGER');
+    column('pairs', 'role', 'TEXT');
     column('messages', 'original_reply_to', 'TEXT');
     column('messages', 'reply_source', 'TEXT');
     column('messages', 'reply_expected', 'INTEGER NOT NULL DEFAULT 0');
+    column('messages', 'agy_phase', 'TEXT');
     column('messages', 'delivery_epoch', 'TEXT');
     if (!db.prepare(                          embeddedSource("sql", `PRAGMA table_info(messages)`)).all().some(r => r.name === 'snapshot_required')) {
       column('messages', 'snapshot_required', 'INTEGER NOT NULL DEFAULT 0');

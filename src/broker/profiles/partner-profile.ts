@@ -55,17 +55,17 @@ export class PartnerProfiles {
   waiting(peer:Peer,error:unknown):void{const intent=this.intent(peer);if(intent)this.store.setSetting(key(peer),{...intent,error:{code:String((error as BridgeError).code??'profile_unverified'),message:describeError(error)}});}
   initialize(peer:Peer):void{
     if(peer.owner!=='nxbridge'||peer.sessionId||this.intent(peer))return;
-    const {profile:requested,sources}=resolveProfileDefaults(this.home,this.config,peer.host);
-    this.store.setSetting(key(peer),{requested,sources,source:'defaults',status:'pending',...(freezesProfile(this.config,peer.host)?{capture:true}:{}),at:Date.now()} satisfies PartnerProfileIntent);
+    const {profile:requested,sources}=resolveProfileDefaults(this.home,this.config,peer.host,{},peer.orchestratorRole);
+    this.store.setSetting(key(peer),{requested,sources,source:'defaults',status:'pending',...(!peer.orchestratorRole&&freezesProfile(this.config,peer.host)?{capture:true}:{}),at:Date.now()} satisfies PartnerProfileIntent);
   }
   set(peer:Peer,profile:ModelProfile,reset=false):void{
     const old=this.intent(peer),changed=profileFields.filter(field=>profile[field]!==undefined);
-    const defaults=!peer.sessionId&&(reset||!old)?resolveProfileDefaults(this.home,this.config,peer.host,reset?{}:profile):{profile:reset?{}:old?.requested??{},sources:reset?{}:old?.sources??{}};
+    const defaults=!peer.sessionId&&(reset||!old)?resolveProfileDefaults(this.home,this.config,peer.host,reset?{}:profile,peer.orchestratorRole):{profile:reset?{}:old?.requested??{},sources:reset?{}:old?.sources??{}};
     const requested={...defaults.profile,...(reset?{}:profile)},explicitFields=reset?[]:[...new Set([...(old?.explicitFields??[]),...changed])];
     const sources:ProfileSources={...defaults.sources,...Object.fromEntries(explicitFields.map(field=>[field,'explicit']))};
     const retained=peer.sessionId&&peer.host==='codex'&&!reset&&changed.length===1&&changed[0]==='serviceTier'&&old?.context!==undefined&&!this.blocksIntent(peer,old)
       ? {context:old.context,...(old.resolved?{resolved:{...old.resolved,...profile}}:{})}:{};
-    this.store.setSetting(key(peer),{requested,sources,explicitFields,source:reset?'defaults':'explicit',status:hasProfile(requested)?'pending':'applied',at:Math.max(Date.now(),(old?.at??0)+1),...(peer.sessionId?{sessionId:peer.sessionId}:{}),...(!peer.sessionId&&freezesProfile(this.config,peer.host)&&!explicitFields.includes('model')?{capture:true,...(explicitFields.includes('effort')?{captureEffort:false as const}:{})}:{}),...retained} satisfies PartnerProfileIntent);
+    this.store.setSetting(key(peer),{requested,sources,explicitFields,source:reset?'defaults':'explicit',status:hasProfile(requested)?'pending':'applied',at:Math.max(Date.now(),(old?.at??0)+1),...(peer.sessionId?{sessionId:peer.sessionId}:{}),...(!peer.sessionId&&!peer.orchestratorRole&&freezesProfile(this.config,peer.host)&&!explicitFields.includes('model')?{capture:true,...(explicitFields.includes('effort')?{captureEffort:false as const}:{})}:{}),...retained} satisfies PartnerProfileIntent);
   }
   syncConfiguration():void{
     for(const peer of this.store.peers()){const intent=this.intent(peer);if(intent?.capture&&!freezesProfile(this.config,peer.host))this.store.setSetting(key(peer),{...intent,capture:false});}

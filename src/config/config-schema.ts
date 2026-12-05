@@ -12,6 +12,8 @@ export const CONFIG_FIELDS:ConfigField[]=[
   field('collaboration.implicit','implicit',z.enum(['on-demand','never']),'on-demand 或 never'),
   field('collaboration.compatibility_wake','compatibilityWake',z.enum(['notify','strict']),'notify 或 strict'),
   field('collaboration.subagent_send','subagentSend',z.enum(['allow-verified','deny']),'allow-verified 或 deny'),
+  field('collaboration.orchestrator_mode','orchestratorMode',z.enum(['single','dual']),'single 或 dual',true),
+  field('collaboration.codex_subagents','codexSubagents',z.enum(['enabled','host']),'enabled 或 host'),
   field('collaboration.sync_tip_minutes','syncTipMinutes',z.number().int().nonnegative().max(2147483647),'0～2147483647 的整数分钟，0 关闭',true),
   field('collaboration.context_tip_tokens','contextTipTokens',z.array(positive).max(16).refine(values=>values.every((value,index)=>index===0||value>values[index-1]!)),'最多 16 个严格递增的正整数 token 阈值，空数组关闭上下文提醒',true),
   field('collaboration.idle_notice_minutes','idleNoticeMinutes',z.number().int().nonnegative().max(2147483647),'0～2147483647 的整数分钟，0 关闭',true),
@@ -26,6 +28,13 @@ export const CONFIG_FIELDS:ConfigField[]=[
     field(`partners.${host}.profile_source`,`partnerProfiles.${host}.source`,z.enum(['recommended','host','frozen']),'recommended、host 或 frozen'),
   ]),
   field('partners.codex.service_tier','partnerProfiles.codex.serviceTier',nonempty,'档位名（如 standard、fast、ultrafast）'),
+  field('partners.codex.plan.model','partnerProfiles.codexPlan.model',profileName,'非空的模型名称（宿主接受的名称或别名）'),
+  field('partners.codex.plan.effort','partnerProfiles.codexPlan.effort',z.union([profileName,z.number().finite()]),'非空的推理强度名称（如 high）或数值'),
+  field('partners.codex.plan.service_tier','partnerProfiles.codexPlan.serviceTier',nonempty,'档位名（如 standard、fast、ultrafast）'),
+  field('partners.codex.plan.sandbox','partnerProfiles.codexPlan.sandbox',z.enum(['read-only','host-default']),'read-only 或 host-default'),
+  field('partners.codex.execute.model','partnerProfiles.codexExecute.model',profileName,'非空的模型名称（宿主接受的名称或别名）'),
+  field('partners.codex.execute.effort','partnerProfiles.codexExecute.effort',z.union([profileName,z.number().finite()]),'非空的推理强度名称（如 high）或数值'),
+  field('partners.codex.execute.service_tier','partnerProfiles.codexExecute.serviceTier',nonempty,'档位名（如 standard、fast、ultrafast）'),
   field('hosts.codex.endpoint','codexEndpoint',nonempty,'非空端点地址'),
   field('hosts.codex.auth_token_env','codexAuthTokenEnv',z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),'保存凭据的环境变量名'),
   ...Object.keys(DEFAULT_RETENTION).map(key=>field('retention.'+key.replace(/[A-Z]/g,value=>'_'+value.toLowerCase()),'retention.'+key,key==='logBackups'?positive.max(10):key==='maintenanceIntervalMs'?duration:positive,key==='logBackups'?'1～10 的整数':'正整数',true)),
@@ -43,7 +52,7 @@ export function configurationField(key:string):ConfigField{
   const value=CONFIG_FIELDS.find(field=>field.key===key);if(!value)throw new BridgeError('config_key_unknown',`未知配置项 ${key}；用 agybridge config list 查看可用键名。`);return value;
 }
 export function legacyDocument(value:Record<string,unknown>):Record<string,unknown>{
-  for(const prefix of ['retention','partnerProfiles','partnerProfiles.codex','partnerProfiles.agy']){
+  for(const prefix of ['retention','partnerProfiles','partnerProfiles.codex','partnerProfiles.agy','partnerProfiles.codexPlan','partnerProfiles.codexExecute']){
     const item=configValue(value,prefix);
     if(item!==undefined&&(!item||typeof item!=='object'||Array.isArray(item)))throw new BridgeError('invalid_config',`${prefix} 必须是配置对象；旧 JSON 未修改。`);
   }

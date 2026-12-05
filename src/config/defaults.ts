@@ -12,6 +12,8 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   implicit: 'on-demand',
   compatibilityWake: 'notify',
   subagentSend: 'allow-verified',
+  orchestratorMode: 'dual',
+  codexSubagents: 'enabled',
   questionTimeoutMs: 600000,
   syncTipMinutes: 30,
   contextTipTokens: [400000,600000,850000],

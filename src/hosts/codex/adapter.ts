@@ -211,8 +211,13 @@ export function threadRegistration(thread:CodexThread,endpoint:string,profile:Co
     endpoint:{mode:'app-server',address:endpoint,epoch:endpoint,pid:null,procStart:null,...(thread.path?{nativeSession:{transcriptPath:thread.path}}:{}),...(Object.keys(evidence).length?{codexPermission:evidence}:{})}};
 }
 
+export function codexSubagentLaunchArgs(config:Pick<BridgeConfig,'codexSubagents'>):string[]{
+  return config.codexSubagents==='host'?[]:['-c','features.multi_agent=true','-c','features.multi_agent_v2=true'];
+}
+
 export class CodexAdapter extends EventEmitter {
   modelProfile:(peer:Peer)=>import('../../types.js').ModelProfile=()=>({});
+  planSandbox:(peer:Peer)=>boolean=()=>false;
   acceptedTakeoverPermission:(peerId:string)=>AcceptedTakeoverPermission|undefined=()=>undefined;
   private readonly takeoverProbeGenerations=new WeakMap<RpcClient,string>();
   turnOrigin?:CodexTurnOriginProvider;
@@ -1577,7 +1582,8 @@ export class CodexAdapter extends EventEmitter {
     const authentication=authenticatedLoopback?['--ws-auth','capability-token','--ws-token-file',createRuntimeToken(this.home,saved)]:[];
     const bootstrap=peerId&&sessionId?CODEX_RESTORE_BOOTSTRAP:[];
 
-    const nativeArgs=['--no-daemon',...bootstrap,'-c','check_for_update_on_startup=false','-c','thread_unload_delay_secs=0','app-server','--listen',endpoint,...authentication];
+    const subagentArgs=codexSubagentLaunchArgs(this.config);
+    const nativeArgs=['--no-daemon',...bootstrap,'-c','check_for_update_on_startup=false','-c','thread_unload_delay_secs=0',...subagentArgs,'app-server','--listen',endpoint,...authentication];
     rotateLog(logfile,retention.logMaxBytes,retention.logBackups);
     await timeCodexRestart('prepare_process_registry',()=>prepareProcessRegistry(this.home));
     this.requireMember(peerId);
@@ -1646,7 +1652,7 @@ export class CodexAdapter extends EventEmitter {
         this.ownedRoutes.created({peer:{...peer,sessionId:id},endpoint:{address:endpoint,epoch:endpoint,peerId:peer.id,mode:'app-server',
           pid:runtime?.pid??null,procStart:runtime?.procStart??null,...(runtime?{runtimeId:runtime.id}:{}),active:true,seenAt:Date.now()}},rpc);
       }
-    }),thread=result.thread;
+    },{readOnly:this.planSandbox(peer)}),thread=result.thread;
     try{
       await guard();
       await rpc.request('thread/name/set',{threadId:thread.id,name:peer.name},{mutation:true});

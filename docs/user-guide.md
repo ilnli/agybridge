@@ -8,6 +8,8 @@
 
 **常见用法（AGY 主窗口 ↔ Codex 后台/前台）：** 在项目目录里打开 `agy` TUI，照常交代任务或明确要求与 Codex 分工（例如“把后端实现和单测交给 Codex，你负责整体架构和前端”）。如果同目录没有已打开的 Codex 窗口，`agybridge` 会自动在后台启动一个专用 Codex App Server 搭档；AGY 通过 `codex.send_message` 发信并调用 `codex.wait_partner` 在后台挂起监听，Codex 完成后通过 `agy.send_message` 回信，**空闲中的 AGY 前台窗口会被自动唤醒并收到完整回复**。
 
+**AGY Orchestrator 双阶段编排与 Codex 子代理：** 当你在 AGY 中使用 Orchestrator（Plan + Execute 双阶段模式）时，`agybridge` 默认启用 `dual` 模式：在 Plan 阶段 AGY 通过只读工具 `codex.consult_partner` 与专用**只读 `plan` Codex**（默认 `gpt-6.2-astra` `xhigh` + `read-only` 沙箱）审查架构与边界（未收到或未读完 Codex 回复前会自动拦截 `exit_plan_mode`）；进入 Execute 阶段后自动路由到 **`execute` Codex**（默认 `gpt-6.2-sol` `xhigh`），并通过 `nxref:msg:<plan_reply_id>` 零拷贝交接规划结论。若希望只保留单个 Codex 搭档复用 Prompt Cache，可通过 `agybridge config set collaboration.orchestrator_mode single` 切换为单配对模式；两种模式下后台 Codex 默认开启原生多代理（`collaboration.codex_subagents = "enabled"`），支持 Codex 自己用 `spawn_agent` 拉起内部子代理并行协作。
+
 **双向对等协作（Codex 窗口 ↔ AGY 后台/前台）：** 从 Codex 窗口发起协作时，若同目录没有未配对的 AGY 窗口，`agybridge` 可通过 **`agy acp --stdio`** 在后台拉起并托管 AGY 会话，支持 `session/resume` 断线续接、动态切换模型与推理强度（`thought_level`）、ACP 执行模式（`default` / `accept-edits` / `plan`）与细粒度权限对齐（非 `bypass` 源会话绝不静默跳过审批，遇到权限请求时自动转为 `needsHuman` 等待 `agybridge open agy` 前台接管），同时兼容 Antigravity CLI（`~/.gemini/antigravity-cli`）与 Antigravity 2.0 IDE（`~/.gemini/antigravity`）双路径会话历史及本地 `ConversationService` 配对标签自动同步（`agybridge:paired`）。
 
 | 组成部分 | 作用 |
@@ -65,14 +67,14 @@ agybridge uninstall                    # 卸载插件与命令（加 --purge 同
 ```sh
 agybridge status                                             # 查看所有配对、成员状态与投递计数
 agybridge pair                                               # 查看未配对窗口与可接回的历史后台搭档
-agybridge pair --agy <ID> --codex <ID> [--replace]           # 手动指定两端配对
+agybridge pair --agy <ID> --codex <ID> [--role plan|execute] [--replace]  # 手动指定两端配对（可选指定 Orchestrator 槽位）
 agybridge pair --restore <原配对ID>                          # 接回已结束的原配对与原会话
 agybridge open codex                                         # 在前台临时接管后台 Codex 会话（待刷新 hooks 且空闲时先按原会话重启；关窗后由配对 AGY 询问权限改动）
 agybridge open agy [--interrupt]                             # 暂停后台 AGY ACP 并在前台 agy --conversation 接管
 agybridge adopt codex [--session <ID>]                       # 将前台关闭后的 Codex 会话转交后台托管
 agybridge release codex                                      # 将后台 Codex 会话交还用户窗口
 agybridge retire --member <ID>                               # 重新核验并回收已解除配对的残留自有后台
-agybridge partner-profile codex|agy [--model <M>] [--effort <E>] [--service-tier <档位>] [--reset]  # 查看或修改后台搭档模型、推理强度与 Codex 服务档位（standard/fast 或原样档位名）
+agybridge partner-profile codex|agy [--role plan|execute] [--model <M>] [--effort <E>] [--service-tier <档位>] [--reset]  # 查看或修改后台搭档（或指定 Orchestrator 槽位）模型、推理强度与 Codex 服务档位
 agybridge pause / resume / unpair                            # 暂停、恢复或解除当前配对
 agybridge restart codex [--result <请求ID>]                  # 空闲时平滑冷重启后台 Codex 运行时，或按请求 ID 只读查询结果
 agybridge recover codex --dry-run / --turn <turn ID>         # 查看或显式恢复卡住/失败的后台 Codex 轮次

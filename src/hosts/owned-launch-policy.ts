@@ -6,14 +6,18 @@ import {delay} from '../shared/time.js';
 import { nativeServiceTier } from './codex/codex-service-tier.js';
 import { codexThreadLoaded } from './codex/codex-restart.js';
 
-export function ownedCodexPolicy(source:PermissionClass):Record<string,unknown>{
-  const automatic=source!=='bypass',approval=automatic?'on-request':'never',sandbox=automatic?'workspace-write':'danger-full-access',reviewer=automatic?'auto_review':'user';
+export interface OwnedCodexPolicyOptions {
+  readOnly?: boolean;
+}
+
+export function ownedCodexPolicy(source:PermissionClass,options?:OwnedCodexPolicyOptions):Record<string,unknown>{
+  const automatic=source!=='bypass',approval=automatic?'on-request':'never',sandbox=options?.readOnly?'read-only':automatic?'workspace-write':'danger-full-access',reviewer=automatic?'auto_review':'user';
   return{approvalPolicy:approval,sandbox,approvalsReviewer:reviewer,config:{approval_policy:approval,sandbox_mode:sandbox,approvals_reviewer:reviewer}};
 }
 
-export async function startOwnedCodex(rpc:RpcClient,cwd:string,source:PermissionClass,beforeLaunch?:()=>void|Promise<void>,beforeCreate?:()=>void|Promise<void>,profile:ModelProfile={},onStarted?:(id:string)=>void):Promise<any>{
+export async function startOwnedCodex(rpc:RpcClient,cwd:string,source:PermissionClass,beforeLaunch?:()=>void|Promise<void>,beforeCreate?:()=>void|Promise<void>,profile:ModelProfile={},onStarted?:(id:string)=>void,options?:OwnedCodexPolicyOptions):Promise<any>{
   let automatic=source!=='bypass',result:any,submitted=false;
-  const start=async()=>{submitted=false;await beforeLaunch?.();await beforeCreate?.();submitted=true;const policy=ownedCodexPolicy(automatic?'prompting':'bypass');
+  const start=async()=>{submitted=false;await beforeLaunch?.();await beforeCreate?.();submitted=true;const policy=ownedCodexPolicy(automatic?'prompting':'bypass',options);
     const result=await rpc.request('thread/start',{cwd,serviceName:'agybridge',...policy,...(profile.model?{model:profile.model}:{}),...(profile.serviceTier===undefined?{}:{serviceTier:nativeServiceTier(profile.serviceTier)}),config:{...policy.config as object,...(profile.effort!==undefined?{model_reasoning_effort:profile.effort}:{})}},{mutation:true,timeout:30000});
     if(typeof result.thread?.id==='string')onStarted?.(result.thread.id);
     return result;
@@ -30,7 +34,9 @@ export async function startOwnedCodex(rpc:RpcClient,cwd:string,source:Permission
     }
     const evidence=codexRuntimeEvidence(result);
     if(profile.model!==undefined&&result.model!==profile.model||profile.effort!==undefined&&result.reasoningEffort!==profile.effort)throw new BridgeError('profile_verification_failed','宿主未采用新后台要求的模型或 effort，原任务未提交。');
-    if(automatic?classifyCodexPermission(evidence)!=='prompting':classifyCodexPermission(evidence)!=='bypass')throw new BridgeError('autonomous_policy_unavailable','宿主没有采用新后台要求的无人审批策略，未提交任务；请检查原生管理策略。');
+    if(options?.readOnly){
+      if(evidence.sandbox!=='read-only'||(automatic?classifyCodexPermission(evidence)!=='prompting':evidence.approval!=='bypass'))throw new BridgeError('autonomous_policy_unavailable','宿主未采用规划槽位要求的只读沙箱策略，未提交任务；请检查原生管理策略。');
+    }else if(automatic?classifyCodexPermission(evidence)!=='prompting':classifyCodexPermission(evidence)!=='bypass')throw new BridgeError('autonomous_policy_unavailable','宿主没有采用新后台要求的无人审批策略，未提交任务；请检查原生管理策略。');
     return result;
   }catch(error){
     await unloadFailedOwnedCodex(rpc,result?.thread?.id,error);

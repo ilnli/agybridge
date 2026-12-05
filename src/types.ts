@@ -1,5 +1,11 @@
 import type { FieldObservation } from './storage/observed-fields.js';
 export type Host = 'agy' | 'codex';
+export type OrchestratorMode = 'single' | 'dual';
+export type OrchestratorPhase = 'plan' | 'execute';
+export type PartnerRole = 'plan' | 'execute';
+export type PartnerRoleSelector = 'auto' | PartnerRole;
+export type CodexPlanSandbox = 'read-only' | 'host-default';
+export type CodexSubagentPolicy = 'enabled' | 'host';
 export interface ModelProfile {model?:string;effort?:string|number;serviceTier?:string}
 export type PartnerProfileSource='recommended'|'host'|'frozen';
 export type PeerState = 'ready' | 'busy' | 'needsHuman' | 'offline' | 'unknown' | 'paused' | 'starting';
@@ -62,6 +68,8 @@ export interface Peer {
   activityAt?: number;
   rootPeerId?: string;
   rootBinding?: {key:string;epoch:string};
+  slotOf?: string;
+  orchestratorRole?: PartnerRole;
   launchFailure?: {at:number;code?:string;message:string};
   enabled?: boolean;
 }
@@ -98,6 +106,7 @@ export interface Pair {
   id: string;
   agy: string;
   codex: string;
+  role?: PartnerRole;
   paused: boolean;
   archived: boolean;
   createdAt: number;
@@ -112,6 +121,7 @@ export interface Message {
   inReplyTo: string | null;
   replySource?: 'explicit' | 'auto';
   replyExpected?: boolean;
+  agyPhase?: OrchestratorPhase;
   via: string | null;
   callId: string;
   state: DeliveryState;
@@ -175,7 +185,12 @@ export interface BridgeConfig {
   agyCommand?: string[];
   codexEndpoint?: string;
   codexAuthTokenEnv?: string;
-  partnerProfiles?: Partial<Record<Host, ModelProfile & {source?:PartnerProfileSource}>>;
+  orchestratorMode: OrchestratorMode;
+  codexSubagents: CodexSubagentPolicy;
+  partnerProfiles?: Partial<Record<Host, ModelProfile & {source?:PartnerProfileSource}>> & {
+    codexPlan?: ModelProfile & {sandbox?:CodexPlanSandbox};
+    codexExecute?: ModelProfile;
+  };
   profileWarnings?: string[];
   subagentSend: 'allow-verified' | 'deny';
   questionTimeoutMs?: number;

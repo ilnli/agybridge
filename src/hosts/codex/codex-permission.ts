@@ -2,7 +2,7 @@ import type { CodexPermissionEvidence, PermissionClass, Endpoint } from '../../t
 import { mergeObservedFields, type FieldObservation } from '../../storage/observed-fields.js';
 import { readSessionProfile, type SessionProfile } from './codex-session-profile.js';
 
-const sandboxes:Record<string,string>={readOnly:'read-only',workspaceWrite:'workspace-write',dangerFullAccess:'danger-full-access'};
+const sandboxes:Record<string,string>={readOnly:'read-only',read_only:'read-only',workspaceWrite:'workspace-write',workspace_write:'workspace-write',dangerFullAccess:'danger-full-access',danger_full_access:'danger-full-access'};
 
 export function codexEvidenceContext(sessionId:string|null,endpoint:Endpoint):string{
   return JSON.stringify([sessionId,endpoint.bindingEpoch,endpoint.pid,endpoint.procStart]);
@@ -34,7 +34,8 @@ export function codexProfileEvidence(profile:SessionProfile):CodexPermissionEvid
   if(!profile.verified||!profile.complete)return;
   const p=profile.settings,permission=p.permissionProfile;
   if(!permission&&!p.sandbox&&p.approvalPolicy===undefined&&p.approvalsReviewer===undefined)return;
-  const sandbox=permission?.type==='disabled'?'danger-full-access':permission?.type==='managed'?'workspace-write':p.sandbox?.type??'unknown';
+  const explicitSandbox=p.sandbox?.type?(sandboxes[p.sandbox.type]??p.sandbox.type):undefined;
+  const sandbox=explicitSandbox==='read-only'?'read-only':permission?.type==='disabled'?'danger-full-access':permission?.type==='managed'?(explicitSandbox&&explicitSandbox!=='unknown'?explicitSandbox:'workspace-write'):explicitSandbox??'unknown';
   return{sandbox:sandboxes[sandbox]??sandbox,approval:p.approvalPolicy==='never'?'bypass':p.approvalPolicy!==undefined?'prompting':'unknown',...(p.approvalsReviewer==='auto_review'?{autoReview:true}:p.approvalsReviewer==='user'?{autoReview:false}:{})};
 }
 export async function persistedCodexPermission(file:unknown,sessionId:string):Promise<CodexPermissionEvidence|undefined>{

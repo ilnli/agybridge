@@ -9,6 +9,8 @@ export class FakeAdapter extends EventEmitter{
   delivered:Message[]=[];
   fail?:Error;
   created:Peer[]=[];
+  planSandbox:(peer:Peer)=>boolean=()=>false;
+  createdReadOnly=new Map<string,boolean>();
   released:Peer[]=[];
   runtimeReleased=false;
   attached:{peer:Peer;endpoint:Endpoint}[]=[];
@@ -62,6 +64,7 @@ export class FakeAdapter extends EventEmitter{
   async create(peer:Peer,requesterOrGuard?:string|(()=>void|Promise<void>),guardOrPermission?:PermissionClass|(()=>void|Promise<void>),permissionOrCreate?:PermissionClass|(()=>void|Promise<void>),beforeCreate?:()=>void|Promise<void>):Promise<RegisterInput>{
     const guard=typeof requesterOrGuard==='function'?requesterOrGuard:typeof guardOrPermission==='function'?guardOrPermission:undefined;
     await guard?.();await(typeof permissionOrCreate==='function'?permissionOrCreate:beforeCreate)?.();
+    this.createdReadOnly.set(peer.id,this.planSandbox(peer));
     this.created.push(peer);return registration(peer.host,'implicit-'+peer.id,{state:'ready'});
   }
   async handoffToForeground(peer:Peer,_interrupt=false){return{sessionId:peer.sessionId??'handoff-'+peer.id,configHome:process.cwd()};}

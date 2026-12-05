@@ -12,6 +12,11 @@
   - 通过 `agy plugin install` 安装 `plugins/agy` 插件，向 AGY 注入 `codex` MCP 服务（工具名形如 `mcp_agybridge_codex_*`）、常驻规则 `rules/AGENTS.md`、`partner` 技能及生命周期 hooks（`SessionStart`、`PreInvocation`、`PreToolUse`、`PostToolUse`、`Stop`）。
   - **主唤醒路径（`wait_partner`）**：`mcp_config.json` 将 `wait_partner` 配置为 `eager: true` + `background: "always"` + `timeoutSeconds: -1`。AGY 发出期待回复的 `send_message(..., reply_expected: true)` 后调用 `wait_partner` 立即转入后台挂起并结束当前轮次；当 Codex 发来消息、提出问题或产生需唤醒的运行通知时，协调器立即结算该挂起请求，将消息正文直接唤醒并注入空闲的 AGY 前台窗口。
   - **兜底唤醒与防循环**：若 AGY 未挂起 `wait_partner` 而消息已在收件箱待处理，`Stop` hook（在 `continuationActive !== true` 时）返回 `{"decision": "continue", "reason": ...}` 提示调用 `receive_messages` 取件；`PreInvocation` 在 `wait_partner` 刚唤醒后的短窗口内自动抑制重复控制指令触发。
+  - **AGY Orchestrator 双阶段路由与保护**：
+    - `collaboration.orchestrator_mode = "dual"`（默认）通过虚拟槽位成员（`Peer.slotOf = rootPeer.id`、`sessionId = "${rootSessionId}#plan"`）为同一 AGY Orchestrator 会话维护完全隔离的 `plan` 与 `execute` 两个 1:1 Codex 配对；`plan` 槽位后台 Codex 默认使用 `partners.codex.plan`（推荐 `gpt-6.2-astra` + `xhigh` + 原生 `sandbox = "read-only"`），`execute` 槽位默认使用 `partners.codex.execute`（推荐 `gpt-6.2-sol` + `xhigh`）。`collaboration.orchestrator_mode = "single"` 则复用单一 Codex 配对并在消息上附加 `agy_phase: "plan" | "execute"` 与只读/执行 `phase_guidance` 信封（保留 Prompt Cache）。
+    - AGY 侧新增只读规划工具 `codex.consult_partner`（`readOnlyHint: true`，默认 `agy_phase: "plan"` + `partner_role: "plan"`），且 `send_message` / `ask` / `status` / `receive_messages` / `partner_profile` / `choose_partner` 支持可选 `partner_role: "auto" | "plan" | "execute"`（及 `phase: "plan" | "execute"`）。
+    - `PreToolUse` 对 `exit_plan_mode` 施加守卫：若 AGY 家族收件箱仍有未读回信，或仍有未收到回复且未挂起 `wait_partner` 的 `reply_expected` 消息/提问，则拒绝 `exit_plan_mode` 防止规划未吸收 Codex 审查意见就提前切入执行；放行后自动切至 `execute` 阶段，`enter_plan_mode` 或后续新用户指令再切回 `plan` 阶段。`Stop` hook 对 `TERMINAL_STEP_TYPE`（如 `exit_plan_mode`）保留待回复标记。
+    - `nxref:msg:<id>` 与 `read_messages` 跨同一 AGY 根会话的 `plan`/`execute` 家族槽位解析，支持将 `plan` Codex 的审查意见零拷贝交接给 `execute` Codex。
   - **工具放行与引用展开**：`PreToolUse` hook 对 `mcp_agybridge_codex_*` 与普通 `invoke_subagent` 返回 `{"decision": "allow"}`；当 `invoke_subagent` / `send_message` / `run_workflow` 含有未加引号/反引号的裸 `nxref:msg:<id>` 或 `nxref:agent:<id>` 时，经 `overwrite` 展开后再放行，引用无效或 hook 逼近 10 秒总时限时均以退出码 `0` 显式输出 `{"decision": "deny"}` 拦截（兼容 AGY `1.5.14–1.5.24` 与 `1.5.25+` 的 fail-open 策略），避免泄露未展开引用。
   - **子代理识别兼容**：在 AGY `1.5.22+` 优先使用宿主原生传入的 `rootConversationId` 区分根会话与子代理；在旧版 AGY `1.5.14–1.5.21` 自动回退到 transcript 与 `conversation_summaries.db` 识别。
 
@@ -27,6 +32,8 @@ Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `upda
 按 Codex 运行形态，消息投递分为三类：
 
 1. **agybridge 托管的专用后台 Codex（`--no-daemon app-server`）**：
+   - 当 `collaboration.codex_subagents = "enabled"`（默认）时，托管启动自动附带 `-c features.multi_agent=true -c features.multi_agent_v2=true`，允许根 Codex 在内部通过 `spawn_agent` 拉起原生子代理并行执行独立子切片（子代理仍仅向父 Codex 汇报，禁止直接调用 `agy.*`）；设为 `host` 时仅沿用宿主自身配置。
+   - 若后台 Codex 为 Orchestrator `plan` 槽位且 `partners.codex.plan.sandbox = "read-only"`（默认），启动时无论源会话权限类别如何均强制下发 `sandbox: "read-only"` 并做回执核验。
    - 空闲时，协调器通过 `thread/inject_items` 注入成对的 `agy.receive_messages` 调用与结果（带唯一 `call_id`），再以空 `input` 调用 `turn/start` 续跑；忙碌时由 Codex 在 hook 提示下主动调用 `agy.receive_messages` 取件。
    - Linux / WSL 与 Windows 在官方二进制支持 `--ws-auth` 与 `--ws-token-file` 时，优先使用带本地随机令牌认证的回环 WebSocket；macOS 默认使用私有 Unix socket 并严格核验符号链接目标与监听进程代次。
    - 连接握手先以只读 `codex-backend` 获取实际服务端版本，再以一致版本的 `codex-tui` 身份建立工作连接，确保模型请求的原生 originator 与 User-Agent 与官方 TUI 完全一致。
@@ -97,6 +104,8 @@ Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `upda
 | 键名 | 说明 |
 |---|---|
 | `collaboration.implicit` | `on-demand`（默认，无候选时按需新建后台搭档）或 `never` |
+| `collaboration.orchestrator_mode` | `dual`（默认，AGY Orchestrator 拆分为独立只读 `plan` 与 `execute` 两个 Codex 配对）或 `single`（单配对共享上下文并附带 `agy_phase` 信封） |
+| `collaboration.codex_subagents` | `enabled`（默认，托管后台 Codex 启动自动启用 `features.multi_agent` / `multi_agent_v2` 允许主 Codex 拉起原生子代理）或 `host`（沿用宿主配置） |
 | `collaboration.compatibility_wake` | `notify`（默认）或 `strict` |
 | `collaboration.subagent_send` | `allow-verified`（默认）或 `deny` |
 | `collaboration.sync_tip_minutes` | 长时间独自忙碌且搭档空闲时的协作提醒间隔（默认 `30`，`0` 关闭） |
@@ -105,7 +114,7 @@ Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `upda
 | `questions.timeout_ms` | 搭档结构化问答超时毫秒数（默认 `600000`） |
 | `hosts.{codex,agy}.binary / command / home` | 指定宿主可执行文件路径、wrapper 启动命令数组或配置目录 |
 | `hosts.codex.endpoint / auth_token_env` | 连接指定外部 Codex App Server 端点及认证令牌环境变量名 |
-| `partners.{codex,agy}.model / effort / profile_source` | 新建后台搭档的默认模型、推理强度及来源策略（`recommended`、`host` 或 `frozen`）；Codex 另支持 `partners.codex.service_tier` 原样转发服务档位 |
+| `partners.{codex,agy}.model / effort / profile_source` | 新建后台搭档的默认模型、推理强度及来源策略（`recommended`、`host` 或 `frozen`）；Codex 另支持 `partners.codex.service_tier` 原样转发服务档位，以及 `partners.codex.{plan,execute}.{model,effort,service_tier}` 与 `partners.codex.plan.sandbox`（`read-only` 默认或 `host-default`）为 Orchestrator 双槽位分别配置异构模型与只读沙箱 |
 | `retention.*` | 事件、消息历史、归档配对、`nxref` 引用缓存与日志轮转保留上限 |
 
 敏感配置项在独立交互终端可通过 `agybridge config set <key> <value>` 直接修改；若由模型在会话内通过 `config` 工具发起，则只生成待确认提案，必须由用户本人在输入框输入 `agybridge config pending` 查看差异并用 `agybridge config confirm <确认码>` 批准后才会生效。

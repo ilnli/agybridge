@@ -61,7 +61,7 @@ function extractSubagentDeliveries(content: string): AgySubagentDelivery[] {
 function classifyAgyTool(toolCall: unknown): ToolExchange {
   if (!toolCall || typeof toolCall !== 'object') return 'other';
   const name = typeof (toolCall as { name?: unknown }).name === 'string' ? (toolCall as { name: string }).name : '';
-  if (/^(?:mcp_(?:agybridge_)?)?codex(?:__|_|[.:])send_message$/.test(name)) return 'send';
+  if (/^(?:mcp_(?:agybridge_)?)?codex(?:__|_|[.:])(?:send_message|consult_partner)$/.test(name)) return 'send';
   if (/^(?:mcp_(?:agybridge_)?)?codex(?:__|_|[.:])(?:receive_messages|wait_partner)$/.test(name)) return 'receive';
   return 'other';
 }
