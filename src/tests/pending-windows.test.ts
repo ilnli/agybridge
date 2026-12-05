@@ -10,8 +10,11 @@ import { codexStartupArguments, processIdentity } from '../process/process.js';
 test('启动参数只接受明确 resume UUID，选项值、fork、last 和提示正文不能当作对话证明',()=>{
   const id='00000000-0000-7000-8000-000000000002';
   assert.equal(codexStartupArguments(['codex','-c','x=1','resume',id]).resumeSessionId,id);
-  for(const args of [['--profile','resume',id],['resume','--last'],['fork',id],['resume',id,'--fork'],['exec','resume',id],[id],['--','resume',id]])assert.equal(codexStartupArguments(['codex',...args]).resumeSessionId,undefined);
+  assert.equal(codexStartupArguments(['codex','--cloud','--env','prod','resume',id]).resumeSessionId,id);
+  assert.equal(codexStartupArguments(['codex','--add-dir','/extra','resume','--env','prod',id]).resumeSessionId,id);
+  for(const args of [['--profile','resume',id],['--env','resume',id],['resume','--last'],['fork',id],['resume',id,'--fork'],['exec','resume',id],[id],['--','resume',id]])assert.equal(codexStartupArguments(['codex',...args]).resumeSessionId,undefined);
   assert.equal(codexStartupArguments(['codex','-m','model','app-server','--listen','stdio://']).appServer,true);
+  assert.equal(codexStartupArguments(['codex','--env','prod','--add-dir','/extra','app-server','--listen','stdio://']).appServer,true);
 });
 
 test('第一轮前的新窗口是候选，发信只保存；实际对话接续同一成员和配对',async t=>{

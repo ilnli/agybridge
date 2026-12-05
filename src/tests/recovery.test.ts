@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { appendFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { atomicJson } from '../shared/files.js';
 import { WebSocketServer } from 'ws';
 import { CodexAdapter } from '../hosts/codex/adapter.js';
 import { exitedOwnedCodexRoute } from '../hosts/codex/codex-owned-routes.js';
@@ -58,19 +59,32 @@ test('独立恢复预算仍阻止尚未到期的后台启动',async t=>{
   t.mock.method(lifecycle(f.broker),'prepare',async()=>{assert.fail('恢复预算尚未到期');});await f.broker.pump();assert.equal(f.store.peer(f.c.id).state,'offline');
 });
 
-for(const stage of ['failed','removed','before-register','legacy','legacy-live','legacy-active','legacy-foreign','unproven','alive'] as const)test('同会话恢复只跳过已确认退出的历史运行时：'+stage,async t=>{
+for(const reason of ['restart_incomplete','interrupted',undefined] as const)test('恢复泵仅自动核验重启失败拥有的暂停：'+(reason??'用户暂停'),async t=>{
+  const f=fixture(t);f.store.pair(f.c.id,f.x.id);const endpoint=f.store.endpoint(f.x.id)!;
+  f.store.updatePeer(f.x.id,{owner:'nxbridge',state:'paused',pauseReason:reason});let attempts=0;
+  t.mock.method(f.codex,'routeExited',async()=>false);
+  t.mock.method(lifecycle(f.broker),'prepare',async()=>{attempts++;});
+  await f.broker.pump();await lifecycle(f.broker).recoveryWork(f.x.id);assert.equal(attempts,reason==='restart_incomplete'?1:0);
+  assert.equal(f.store.peer(f.x.id).pauseReason,reason);assert.equal(f.store.endpoint(f.x.id)?.epoch,endpoint.epoch);
+});
+
+for(const stage of ['failed','removed','before-register','legacy','legacy-live','legacy-active','legacy-foreign','unproven','alive','identity-missing','no-runtime-id','restart-stopped','restart-other'] as const)test('同会话恢复只跳过已确认退出的历史运行时：'+stage,async t=>{
   const f=fixture(t),pair=f.store.pair(f.c.id,f.x.id),peer=f.store.updatePeer(f.x.id,{owner:'nxbridge',state:'offline'});
-  t.mock.method(f.codex,'routeExited',(...[target,address,launch]:Parameters<FakeAdapter['routeExited']>)=>exitedOwnedCodexRoute(f.broker.home,{peer:target,endpoint:address},launch));
+  t.mock.method(f.codex,'routeExited',(...[target,address]:Parameters<FakeAdapter['routeExited']>)=>exitedOwnedCodexRoute(f.broker.home,{peer:target,endpoint:address}));
   const legacy=stage.startsWith('legacy'),alive=stage==='alive'||stage==='legacy-live';
-  const identity=await processIdentity(process.pid),runtimeId=randomUUID(),native={pid:identity.pid,procStart:alive?identity.startedAt:identity.startedAt+'-retired'};
-  const old={...f.store.endpoint(peer.id)!,...native,runtimeId,configHome:f.broker.home,active:!legacy||stage==='legacy-active'};
+  const identity=await processIdentity(process.pid),runtimeId=randomUUID(),native={pid:identity.pid,procStart:stage==='identity-missing'?undefined:alive?identity.startedAt:identity.startedAt+'-retired'};
+  const old={...f.store.endpoint(peer.id)!,...native,procStart:native.procStart??null,runtimeId:stage==='no-runtime-id'?undefined:runtimeId,configHome:f.broker.home,active:!legacy||stage==='legacy-active'};
   f.store.saveEndpoint(old);
   const runtime={id:runtimeId,peerId:peer.id,sessionId:peer.sessionId!,owner:managedMarker(f.broker.home),kind:'owned' as const,state:'failed' as const,endpoint:old.address,configHome:old.configHome,...native,createdAt:1};
   const proof={sessionId:peer.sessionId,runtimeId,endpoint:old.address,configHome:old.configHome,...native};
   const key='managedLaunchProof:'+peer.id;
   if(stage==='failed'||stage==='alive')saveManagedRuntime(f.broker.home,runtime);
+  if(stage.startsWith('restart-')){
+    const file=path.join(f.broker.home,'run','codex-restart-'+createHash('sha256').update(peer.id).digest('hex')+'.json');mkdirSync(path.dirname(file),{recursive:true});
+    atomicJson(file,{version:1,owner:managedMarker(f.broker.home),peerId:peer.id,configHome:old.configHome,sourceId:stage==='restart-stopped'?runtimeId:randomUUID(),...native,profile:{sessionId:peer.sessionId,verified:true,complete:true,live:true}});
+  }
   if(legacy)recordManagedSessionLaunch(f.broker.home,stage==='legacy-foreign'?'another-session':peer.sessionId!,peer.cwd,{...runtime,state:'ready',dedicated:true,executable:process.execPath});
-  else if(stage!=='unproven')f.store.setSetting(key,proof);
+  else if(stage!=='unproven')f.store.setSetting(key,stage.startsWith('restart-')?{...proof,runtimeId:randomUUID(),endpoint:'unix://earlier'}:proof);
   const replacement={...runtime,id:randomUUID(),endpoint:'unix://replacement',state:'starting' as const,createdAt:2};
   if(stage==='before-register')saveManagedRuntime(f.broker.home,replacement);
   const queued=f.store.accept(pair,f.c,'等待恢复后的原投递','unused'),oldUnknown=f.store.accept(pair,f.c,'提交状态不明','uncertain');f.store.claim(oldUnknown.id);f.store.transition(oldUnknown.id,'unknown');
@@ -88,7 +102,7 @@ for(const stage of ['failed','removed','before-register','legacy','legacy-live',
     return replacement.endpoint;
   });
   const manager=lifecycle(f.broker);
-  if(stage==='unproven'||alive||stage==='legacy-active'||stage==='legacy-foreign'){
+  if(alive||stage==='identity-missing'){
     await assert.rejects(manager.prepare(peer),{code:'owned_route_unverified'});
     assert.equal(ensure.mock.callCount(),0);assert.equal(attach.mock.callCount(),1);assert.equal(f.store.endpoint(peer.id)?.runtimeId,old.active?runtimeId:undefined);
   }else{

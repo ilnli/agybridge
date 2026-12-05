@@ -19,10 +19,26 @@ export interface AcpSessionResult {
   modes?:{currentModeId?:string;availableModes?:{id:string;name?:string}[]};
 }
 
+export interface AcpAutoReviewMeta {
+  trigger?:string;
+  reason?:string;
+  decision?:string;
+  [key:string]:unknown;
+}
+
+export interface AcpAntigravityMeta {
+  antigravity?:{
+    autoReview?:AcpAutoReviewMeta;
+    [key:string]:unknown;
+  };
+  [key:string]:unknown;
+}
+
 export interface AcpPermissionRequest {
   sessionId?:string;
-  toolCall?:{title?:string;toolCallId?:string;kind?:string;rawInput?:unknown};
+  toolCall?:{title?:string;toolCallId?:string;kind?:string;rawInput?:unknown;_meta?:AcpAntigravityMeta};
   options?:{optionId:string;name?:string;kind?:string}[];
+  _meta?:AcpAntigravityMeta;
 }
 
 export type AcpPermissionOutcome={outcome:{outcome:'selected';optionId:string}|{outcome:'cancelled'}};
@@ -62,7 +78,8 @@ export class AcpClient extends EventEmitter {
         if(entry.timer)clearTimeout(entry.timer);
         if(message.error){
           const detail=message.error.message??JSON.stringify(message.error);
-          entry.reject(new DeliveryError('acp_error',`AGY ACP ${entry.method} 失败：${detail}`,entry.method==='session/prompt'));
+          const rpcCode=typeof message.error.code==='number'||typeof message.error.code==='string'?String(message.error.code):undefined;
+          entry.reject(Object.assign(new DeliveryError(rpcCode??'acp_error',`AGY ACP ${entry.method} 失败：${detail}`,entry.method==='session/prompt'),...(rpcCode?[{acpCode:rpcCode}]:[])));
         }else{
           entry.resolve(message.result);
         }

@@ -48,6 +48,7 @@ export async function hookClient(host:Host,input:any,provided:(ack:()=>Promise<v
   const peerId=process.env.AGYBRIDGE_MANAGED_PEER,marker=process.env.AGYBRIDGE_OWNED_LAUNCH;
   const lsAddr=host==='agy'?process.env.ANTIGRAVITY_LS_ADDRESS?.trim():undefined;
   const lsCsrf=host==='agy'?process.env.ANTIGRAVITY_CSRF_TOKEN?.trim():undefined;
+  const rootSessionId=host==='agy'&&(typeof input?.rootConversationId==='string'&&input.rootConversationId?input.rootConversationId:typeof input?.root_conversation_id==='string'&&input.root_conversation_id?input.root_conversation_id:undefined);
   try{
     reply=await request(home,host==='agy'?'hook.client.agy':'hook.client',{
       hook_pid:process.pid,
@@ -58,6 +59,7 @@ export async function hookClient(host:Host,input:any,provided:(ack:()=>Promise<v
       input,
       ...(host==='agy'?{
         ...(sessionId?{conversation_id:sessionId}:{}),
+        ...(rootSessionId?{root_conversation_id:rootSessionId}:{}),
         ...(peerId&&marker?.startsWith('agy:')?{owned_launch:{peerId,launchId:marker.slice(4)}}:{}),
         ...(lsAddr&&lsCsrf&&lsCsrf.length<=512?{agy_ls:{address:lsAddr,csrfToken:lsCsrf}}:{}),
       }:{}),

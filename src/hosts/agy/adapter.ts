@@ -54,6 +54,13 @@ function observedMode(result:AcpSessionResult):string|undefined{
   return result.configOptions?.find(option=>option.id==='mode'||option.category==='mode')?.currentValue??result.modes?.currentModeId;
 }
 
+function autoReviewSummary(params:AcpPermissionRequest):string|undefined{
+  const review=params._meta?.antigravity?.autoReview??params.toolCall?._meta?.antigravity?.autoReview;
+  if(!review||typeof review!=='object')return undefined;
+  const parts=[typeof review.trigger==='string'?review.trigger.trim():'',typeof review.reason==='string'?review.reason.trim():''].filter(Boolean);
+  return parts.length?parts.join(': '):undefined;
+}
+
 function sessionAppDataDir(home:string,sessionId:string,endpoint?:Endpoint):string{
   const matches=findAgySessionAppDataDirs(home,sessionId);
   if(matches.length===1)return matches[0]!;
@@ -169,7 +176,9 @@ export class AgyAdapter extends EventEmitter {
     }
     const health=session.health;
     if(!health)return cancelled;
-    const request={id:randomUUID(),method:'session/request_permission',itemId:params.toolCall?.toolCallId,kind:'permission',title:String(params.toolCall?.title??params.toolCall?.kind??'permission')};
+    const baseTitle=String(params.toolCall?.title??params.toolCall?.kind??'permission');
+    const review=autoReviewSummary(params);
+    const request={id:randomUUID(),method:'session/request_permission',itemId:params.toolCall?.toolCallId,kind:'permission',title:review?`${baseTitle} (${review})`:baseTitle};
     return new Promise(resolve=>{
       const cancel=()=>{
         clearTimeout(timer);
@@ -373,8 +382,14 @@ export class AgyAdapter extends EventEmitter {
       let resumed:AcpSessionResult;
       try{
         resumed=await spawned.client.resumeSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers,_meta:{systemPrompt:{append:AGY_ACP_SYSTEM_APPEND}}});
-      }catch{
-        resumed=await spawned.client.loadSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers});
+      }catch(resumeError){
+        try{
+          resumed=await spawned.client.loadSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers});
+        }catch(loadError){
+          const code=String((loadError as {code?:unknown})?.code??(resumeError as {code?:unknown})?.code??'');
+          if(code==='-32002')throw new BridgeError('session_not_found',describeError(loadError));
+          throw loadError;
+        }
       }
       if(resumed.sessionId&&resumed.sessionId!==peer.sessionId)throw new BridgeError('session_changed','AGY ACP 返回了不同的会话 ID。');
       const profile=extractProfile(resumed);

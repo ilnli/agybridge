@@ -24,7 +24,7 @@ AGY and Codex are equal peer partners and coworkers. Neither is the other's suba
 - **GPT-6.2 Sol**: Mainstream workhorse GPT model. Nearly matches Astra on standard engineering stacks at ~60% lower cost. Default choice for medium-to-high difficulty backend features, refactors, and test suites.
 - **GPT-6.2 Astra**: Strongest deep-engineering model. Best at hard backend/distributed systems bugs, concurrency/lifecycle edge cases, security audits, graphics/math modeling, and macro architecture trade-offs.
 - **GPT-6.1 Terra**: Cost-effective option (~30% cheaper than Sol), more literal/rigid. Good for well-scoped, low-to-medium difficulty implementation slices or mechanical migrations.
-- **Effort Guidance**: Use `high` or `xhigh` for Sol and Astra (`max` only for the hardest proofs/bugs). Use `xhigh` for Terra.
+- **Effort & Speed Guidance**: Use `high` or `xhigh` for Sol and Astra (`max` or `ultra` on Codex 0.174+ only for the hardest proofs/bugs; `ultrafast` service tier is available on Sol in Codex 0.174+ while `standard`/`fast` work across older Codex versions). Use `xhigh` for Terra.
 - **Shared GPT Traits**: Strong raw analytical rigor, careful boundary verification, and disciplined execution once scope is clear; weaker at visual taste, prose warmth, and unstated product intuition (tendency to over-engineer unless bounded).
 
 ## Shared Workbench & Zero-Copy Context (`artifacts_dir` + `nxref:`)

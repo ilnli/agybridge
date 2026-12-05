@@ -20,7 +20,7 @@
 ## 环境要求
 
 - **Node.js 24～26**（需要内置 `node:sqlite`，运行 `node -v` 确认）
-- **Antigravity CLI (`agy`)**：已登录（推荐 `1.5.14+`）
+- **Antigravity CLI (`agy`)**：已登录（支持 `1.5.14+`，已验证至 `1.5.25`）
 - **Codex CLI (`codex`)**：已登录，版本至少 `0.164.0`
 
 ## 安装、更新与卸载
@@ -46,8 +46,8 @@ node publish/agybridge.mjs setup
 
 ### 让插件生效并自检
 
-1. **AGY**：新开 `agy` 窗口，或恢复已有会话（`agy --conversation <会话ID>`）加载 `agybridge` 插件。
-2. **Codex**：新开一个会话，在 `/hooks` 中信任 `agybridge` 的 hooks（后台专用 App Server 主路径通过原生接口收信，embedded / 共用 daemon 兼容路径需信任 hooks）。更新插件后重新信任一次即可：`agybridge` 会在后台 Codex 空闲时自动按原会话重启以加载新 hooks，用户自行打开的 Codex 窗口按提示退出并运行 `codex resume <会话ID>` 恢复。
+1. **AGY**：新开 `agy` 窗口，或恢复已有会话（`agy --conversation <会话ID>`，AGY `1.5.16+` 也支持 `agy -r <会话ID>`）加载 `agybridge` 插件。
+2. **Codex**：新开一个会话，在 `/hooks` 中信任 `agybridge` 的 hooks（后台专用 App Server 主路径通过原生接口收信，embedded / 共用 daemon 兼容路径需信任 hooks）。更新插件后重新信任一次即可：`agybridge` 会在后台 Codex 空闲时自动按原会话重启以加载新 hooks（若因配置变更暂时无法按原设置恢复，修好后会自动恢复；不想等可运行 `agybridge unpair` 解除配对，会保留原会话历史但作废未发消息）；用户自行打开的旧 Codex 窗口会在 `agybridge status` 中持续列出恢复方式，按提示退出再运行 `codex resume <会话ID>` 恢复。
 3. **检查状态**：运行 `agybridge doctor` 核对两端 CLI、插件、MCP 与本地 IPC 状态。
 
 ### 更新与卸载

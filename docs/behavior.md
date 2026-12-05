@@ -12,16 +12,17 @@
   - 通过 `agy plugin install` 安装 `plugins/agy` 插件，向 AGY 注入 `codex` MCP 服务（工具名形如 `mcp_agybridge_codex_*`）、常驻规则 `rules/AGENTS.md`、`partner` 技能及生命周期 hooks（`SessionStart`、`PreInvocation`、`PreToolUse`、`PostToolUse`、`Stop`）。
   - **主唤醒路径（`wait_partner`）**：`mcp_config.json` 将 `wait_partner` 配置为 `eager: true` + `background: "always"` + `timeoutSeconds: -1`。AGY 发出期待回复的 `send_message(..., reply_expected: true)` 后调用 `wait_partner` 立即转入后台挂起并结束当前轮次；当 Codex 发来消息、提出问题或产生需唤醒的运行通知时，协调器立即结算该挂起请求，将消息正文直接唤醒并注入空闲的 AGY 前台窗口。
   - **兜底唤醒与防循环**：若 AGY 未挂起 `wait_partner` 而消息已在收件箱待处理，`Stop` hook（在 `continuationActive !== true` 时）返回 `{"decision": "continue", "reason": ...}` 提示调用 `receive_messages` 取件；`PreInvocation` 在 `wait_partner` 刚唤醒后的短窗口内自动抑制重复控制指令触发。
-  - **工具放行与引用展开**：`PreToolUse` hook 对 `mcp_agybridge_codex_*` 与普通 `invoke_subagent` 返回 `{"decision": "allow"}`；当 `invoke_subagent` 的 `Prompt` 含有未加引号/反引号的裸 `nxref:msg:<id>` 或 `nxref:agent:<id>` 时，经 `overwrite` 展开后再放行，引用无效则以 `{"decision": "deny"}` 拦截并说明原因。
+  - **工具放行与引用展开**：`PreToolUse` hook 对 `mcp_agybridge_codex_*` 与普通 `invoke_subagent` 返回 `{"decision": "allow"}`；当 `invoke_subagent` / `send_message` / `run_workflow` 含有未加引号/反引号的裸 `nxref:msg:<id>` 或 `nxref:agent:<id>` 时，经 `overwrite` 展开后再放行，引用无效或 hook 逼近 10 秒总时限时均以退出码 `0` 显式输出 `{"decision": "deny"}` 拦截（兼容 AGY `1.5.14–1.5.24` 与 `1.5.25+` 的 fail-open 策略），避免泄露未展开引用。
+  - **子代理识别兼容**：在 AGY `1.5.22+` 优先使用宿主原生传入的 `rootConversationId` 区分根会话与子代理；在旧版 AGY `1.5.14–1.5.21` 自动回退到 transcript 与 `conversation_summaries.db` 识别。
 
 - **后台托管 AGY 会话（`mode: "agy-acp"`）**：
-  - 当从 Codex 发起协作且没有现成配对时，协调器通过 `agy acp --stdio` 启动独立后台 AGY 进程，经 JSON-RPC over stdio 完成 `initialize` 与 `session/new`（断线恢复走 `session/resume` / `session/load`），并在会话级注入 `codex` MCP 服务与后台协作提示。
-  - 协调器直接通过 ACP `session/prompt` 投递 `<partner-message>`，无需 `wait_partner`；收到 `session/update` 时实时同步工具等待状态、模型/推理强度（`model` / `thought_level`）和 token 用量。
-  - **前台接管（`agybridge open agy`）**：先安全关闭当前后台 ACP 进程（运行中轮次需显式加 `--interrupt` 中断），再在用户交互终端以 `agy --conversation <会话ID>`（保留原模型与推理强度）打开同一会话；退出前台后可自动交还后台继续托管。
+  - 当从 Codex 发起协作且没有现成配对时，协调器通过 `agy acp --stdio` 启动独立后台 AGY 进程，经 JSON-RPC over stdio 完成 `initialize` 与 `session/new`（断线恢复优先走 `session/resume`，不兼容旧版自动回退 `session/load`），并在会话级注入 `codex` MCP 服务与后台协作提示。
+  - 协调器直接通过 ACP `session/prompt` 投递 `<partner-message>`，无需 `wait_partner`；收到 `session/update` 时实时同步工具等待状态、模型/推理强度（`model` / `thought_level`）和 token 用量，保留 JSON-RPC 错误码（如 AGY `1.5.23+` 的 `-32602` 参数/模型拒绝与 `-32002` 会话不存在），并在 AGY `1.5.25+` 可选展示 `autoReview` 权限升级原因（旧版缺省时自动忽略）。
+  - **前台接管（`agybridge open agy`）**：先安全关闭当前后台 ACP 进程（运行中轮次需显式加 `--interrupt` 中断），再在用户交互终端以 `agy --conversation <会话ID>`（兼容识别 `agy --conversation` / `--resume` / `-r` 前台进程，保留原模型与推理强度）打开同一会话；退出前台后可自动交还后台继续托管。
 
 ### Codex CLI 接入与版本兼容
 
-Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `update` 预检阶段直接拒绝。已在隔离协议测试中验证 `0.164.0`、`0.166.0`、`0.171.0`、`0.172.0` 等版本。
+Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `update` 预检阶段直接拒绝。已在隔离协议测试中验证 `0.164.0`、`0.166.0`、`0.171.0`、`0.172.0`、`0.174.0` 等版本。AGY 支持 `1.5.14+` 并已实测验证至 `1.5.25`。
 
 按 Codex 运行形态，消息投递分为三类：
 
@@ -77,7 +78,7 @@ Codex 最低要求 `0.164.0`；更旧或无法核验的版本在 `setup` / `upda
 - **显式轮次恢复（`recover codex`）与冷重启（`restart codex`）**：
   - `agybridge recover codex --dry-run` / `--turn <turn ID>`：由用户在外部交互终端确认后中断卡住的后台轮次或让失败停下的轮次检查进度后继续。
   - `agybridge restart codex`：在后台 Codex 空闲且无在途投递时，按原会话 ID 平滑重启专用 App Server 以加载新版插件、规则或配置；命令开始即输出请求 ID 并最多等待 3 分钟，未结束或无法确认时给出 `agybridge restart codex --result <请求ID>` 只读查询结果，不重复重启。重启前会核验运行时内无其他活跃工作进程（已核实的 MCP 服务及其进程组、Windows 系统控制台与同目录 Codex 原生助手 `codex-code-mode-host` 除外）；重启后若有旧 MCP 进程组未确认退出，会在 `status` 与 `doctor` 中列出进程号，确认退出后自动清除提示。
-- **Codex hooks 自动刷新**：当 `setup` / `update` 修改了 Codex 插件缓存或 `agybridge` 程序入口时，自动记录受影响的运行中后台 Codex。对应配置目录在 `/hooks` 重新信任 `agybridge` 后，协调器在后台会话空闲时逐个按原会话自动重启（同一时间一个，被打断暂停的会话重启后仍保持暂停）；用户自行打开的 Codex 窗口不会被自动重启，会在安装输出、`status` 和 `doctor` 中列出各自的退出并恢复命令（`codex resume <会话ID>`）。Windows 未运行 `agybridge bootstrap` 或后台协调器版本尚未接班时，暂停自动重启并在状态中提示前置步骤。
+- **Codex hooks 自动刷新与中断恢复**：当 `setup` / `update` 修改了 Codex 插件缓存或 `agybridge` 程序入口时，自动记录受影响的运行中后台 Codex 与用户自开窗口。对应配置目录在 `/hooks` 重新信任 `agybridge` 后，协调器在后台会话及其子代理/后台终端均空闲时逐个按原会话自动重启（同一时间一个，被打断暂停的会话重启后仍保持暂停，并跳过意外中断残留的半行历史按最后完整记录续跑）；用户自行打开的旧 Codex 窗口不会被自动重启，会在 `agybridge status` 与 `doctor` 中持续列出各自恢复办法直到对应窗口或共用后台退出。若后台因配置缺失等原因暂时无法按原设置恢复，协调器会暂停投递并自动重试，修好配置后自动恢复；不想等待时可运行 `agybridge unpair --member <成员ID>` 解除配对（原会话与历史保留，尚未发出的消息作废）。Windows 未运行 `agybridge bootstrap` 或后台协调器版本尚未接班时，暂停自动重启并在状态中提示前置步骤。
 - **结构化搭档问答（`ask` / `answer_question`）**：处理搭档委派的任务遇到歧义时，通过 `ask` 向搭档提问（默认 10 分钟超时），避免后台无人值守会话卡在原生交互提问；需最终用户拍板时可提交 `action: "needs_user"` 交由前台窗口向用户确认。
 - **按成员启用/关闭（`on` / `off`）**：关闭期间（`enabled = false`）持久写入 `member-control.json`，协调器、MCP 与 hooks 对该成员停止一切投递、唤醒与自动恢复；关闭可由用户指令或授权的 `set_enabled` 触发，**重新开启（`on`）只接受人工在输入框或独立交互终端亲手执行**。
 - **协调器断线自愈提醒（`broker_outage`）**：协调器连续不可达时，由用户窗口原子认领一次诊断提醒（`agybridge doctor` / `agybridge bootstrap`），无界面后台会话不参与认领，同一目录带冷却上限防止循环唤醒。

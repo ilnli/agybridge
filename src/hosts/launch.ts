@@ -20,7 +20,7 @@ import type {CodexRuntimeRoute} from './codex/codex-lineage.js';
 
 interface LaunchSelection { mode:'native'|'remote';endpoint?:string;tokenEnv?:string }
 const commands=new Set(['agents','exec','e','review','app-server','remote-control','app','mcp','plugin','login','logout','features','queue','completion','sandbox','debug','apply','a','cloud','update','doctor','archive','delete','unarchive','migrate-rollouts','migrate-nfs-db','exec-server','help']);
-const values=new Set(['--remote','--remote-auth-token-env','-C','--cd','-m','--model','-s','--sandbox','-a','--ask-for-approval','-i','--image','--add-dir','-p','--profile','-c','--config','--enable','--disable','--local-provider']);
+const values=new Set(['--remote','--remote-auth-token-env','-C','--cd','-m','--model','-s','--sandbox','-a','--ask-for-approval','-i','--image','--add-dir','-p','--profile','-c','--config','--enable','--disable','--local-provider','--env']);
 export function resumeThreadArgument(args:string[]):string|undefined{
   let resume=false;
   for(let i=0;i<args.length;i++){const arg=args[i]!;if(arg==='--')break;if(arg==='resume'){resume=true;continue;}if(arg==='fork'||arg==='--last')return;

@@ -29,23 +29,25 @@ export async function hookCommand(args:string[],execute:(host:Host,input:any,pro
     return new Promise<void>((resolve,reject)=>process.stdout.write(output,error=>{flushed=true;if(expired)process.exit(exitCode);if(error)reject(error);else resolve();}));
   };
   const arm=(limit:number)=>{
-    clearTimeout(guard);if(rawHost!=='codex')return;
+    clearTimeout(guard);if(rawHost!=='codex'&&rawHost!=='agy')return;
     guard=setTimeout(()=>{
       expired=true;if(flushed){process.exit(0);return;}
       flushGuard=setTimeout(()=>process.exit(exitCode),150);
       if(!written){
         const marker=hookTimeoutMessage(limit===2700?3:10);
-        if(input?.hook_event_name==='SessionEnd'){exitCode=1;process.stderr.write(marker+'\n',()=>process.exit(1));return;}
+        if(rawHost==='codex'&&input?.hook_event_name==='SessionEnd'){exitCode=1;process.stderr.write(marker+'\n',()=>process.exit(1));return;}
         const error=new BridgeError('timeout','本次 hook 已到总时间上限，结果尚未确认。');
         process.stderr.write('agybridge hook：'+error.message+'\n');
-        void write(JSON.stringify({...hookErrorResult(rawHost,input,error) as object,systemMessage:marker})+'\n').catch(()=>process.exit(0));
+        const result=hookErrorResult(rawHost,input,error) as object;
+        const payload=rawHost==='codex'?{...result,systemMessage:marker}:result;
+        void write(JSON.stringify(payload)+'\n').catch(()=>process.exit(0));
       }
     },Math.max(0,limit-(performance.timeOrigin-startedAt)-performance.now()));
   };
-  arm(2700);
+  arm(rawHost==='agy'?9400:2700);
   try{
     let data='';for await(const chunk of process.stdin){data+=chunk;if(data.length>2*1024*1024)throw new BridgeError('input_too_large','输入超过限制。');}input=JSON.parse(data);
-    arm(['SessionEnd','Interrupt'].includes(input.hook_event_name)?2700:9400);
+    arm(rawHost==='codex'&&['SessionEnd','Interrupt'].includes(input.hook_event_name)?2700:9400);
     let acknowledge:(()=>Promise<void>)|undefined;
     if(rawHost!=='agy'&&rawHost!=='codex')throw new BridgeError('invalid_arguments','hook 宿主必须为 agy 或 codex。');
     const host=rawHost,value=await execute(host,input,ack=>{acknowledge=ack;});

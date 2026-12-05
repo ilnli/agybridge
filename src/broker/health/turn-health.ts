@@ -3,7 +3,7 @@ import type { RpcMessage } from '../../ipc/rpc.js';
 import type { ModelRequestStatus } from '../../hosts/codex/codex-model-request.js';
 
 export const SILENCE_MS=10*60*1000,RECENT_PROGRESS_MS=30000;
-export interface NativeHumanRequest {id:string;method:string;itemId?:string}
+export interface NativeHumanRequest {id:string;method:string;itemId?:string;kind?:string;title?:string}
 export interface NativeIssue {kind:'tool_failed'|'approval_denied'|'sandbox_denied';turn_id:string;item_id?:string;tool?:string;exit_code?:number;message?:string;at:number}
                                          
 export function nativeToolIssue(item:any,turnId:string,at:number):NativeIssue|undefined{

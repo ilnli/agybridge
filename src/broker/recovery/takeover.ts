@@ -17,7 +17,10 @@ const key=(peerId:string)=>'takeover:'+peerId;
 export function foregroundMatchesTakeover(value:Takeover,host:Peer['host'],args:string[]):boolean{
   if(codexAppServerArguments(args))return false;
   if(host==='codex'&&value.kind==='remote')return !!value.endpoint&&args.some((arg,index)=>arg==='--remote='+value.endpoint!.address||arg==='--remote'&&args[index+1]===value.endpoint!.address);
-  return value.handle?args.includes('attach')&&args.includes(value.handle):args.includes(value.sessionId)&&args.some(arg=>['--conversation','--resume','--session-id'].includes(arg));
+  if(value.handle)return args.includes('attach')&&args.includes(value.handle);
+  const flags=['--conversation','--resume','--session-id',...(host==='agy'?['-r']:[])];
+  return args.some((arg,index)=>flags.some(flag=>arg===`${flag}=${value.sessionId}`||arg===flag&&args[index+1]===value.sessionId))
+    ||args.includes(value.sessionId)&&args.some(arg=>flags.includes(arg));
 }
 async function observeForeground(store:Store,value:Takeover,host:Peer['host']):Promise<Takeover['foreground'][]|undefined>{
   const rows=[...new Map([

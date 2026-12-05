@@ -22,7 +22,7 @@ runs:
       shell: bash
       env:
         CODEX: ${{ inputs.codex }}
-        CODEX_PIN: 0.172.0
+        CODEX_PIN: 0.174.0
       run: |
         CODEX=${CODEX:-$CODEX_PIN}
         resolve() { if [ "$2" = latest ]; then npm view "$1" version; else echo "$2"; fi; }

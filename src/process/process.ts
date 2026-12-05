@@ -267,20 +267,26 @@ export function windowsArguments(line:string):string[]{
   }
   if(started)args.push(value);return args;
 }
+const codexValueFlags=new Set(['-c','--config','--profile','-p','--enable','--disable','-C','--cd','--model','-m','--sandbox','-s','--ask-for-approval','-a','--remote','--remote-auth-token-env','--add-dir','--image','-i','--local-provider','--env']);
 export function codexAppServerArguments(args:string[]):boolean{
-  const values=new Set(['-c','--config','--profile','-p','--enable','--disable','-C','--cd','--model','-m','--sandbox','-s','--ask-for-approval','-a']);
-  for(let i=1;i<args.length;i++){const arg=args[i]!;if(arg==='--')return false;if(arg.startsWith('-')){if(values.has(arg))i++;continue;}return arg==='app-server';}return false;
+  for(let i=1;i<args.length;i++){const arg=args[i]!;if(arg==='--')return false;if(arg.startsWith('-')){if(codexValueFlags.has(arg))i++;continue;}return arg==='app-server';}return false;
 }
 export function codexDedicatedEndpointArguments(args:string[],endpoint:string):boolean{
   return codexAppServerArguments(args)&&args.some((arg,index)=>arg==='--listen'&&args[index+1]===endpoint||arg==='--listen='+endpoint);
 }
 export function codexStartupArguments(args:string[]):{appServer:boolean;resumeSessionId?:string}{
-  const appServer=codexAppServerArguments(args),values=new Set(['-c','--config','--profile','-p','--enable','--disable','-C','--cd','--model','-m','--sandbox','-s','--ask-for-approval','-a']);
+  const appServer=codexAppServerArguments(args);
   if(appServer||args.includes('--fork'))return{appServer};
   for(let i=1;i<args.length;i++){
-    const value=args[i]!;if(value==='--')break;if(value.startsWith('-')){if(values.has(value))i++;continue;}
+    const value=args[i]!;if(value==='--')break;if(value.startsWith('-')){if(codexValueFlags.has(value))i++;continue;}
     if(value!=='resume')break;
-    const id=args[i+1];return{appServer,...(id&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)?{resumeSessionId:id}:{})};
+    for(let j=i+1;j<args.length;j++){
+      const next=args[j]!;
+      if(next==='--'||next==='--last')return{appServer};
+      if(next.startsWith('-')){if(codexValueFlags.has(next))j++;continue;}
+      return{appServer,...(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(next)?{resumeSessionId:next}:{})};
+    }
+    return{appServer};
   }
   return{appServer};
 }

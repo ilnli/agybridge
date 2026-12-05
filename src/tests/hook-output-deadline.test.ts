@@ -64,3 +64,17 @@ test('退出保护器用 stderr 和退出码1，SessionStart 保留锚点，控�
   assert.match(start.result.systemMessage,/timed out after 10s/);assert.match(start.result.hookSpecificOutput.additionalContext,/standing developer instructions/);
   assert.equal(control.result.decision,'block');assert.match(control.result.systemMessage,/timed out after 10s/);
 });
+
+test('AGY hook 超时兜底兼容 1.5.14–1.5.25：含 nxref 必须 exit 0 返回 deny，普通工具放行且不输出 Codex 专有字段',{timeout:20000},async()=>{
+  const agyScript=(execute:string)=>`import {hookCommand} from ${JSON.stringify(runner)};await hookCommand(['--host','agy'],${execute});`;
+  const [denied,allowed,control,post]=await Promise.all([
+    invoke(agyScript('async()=>new Promise(()=>{})'),{hookEventName:'PreToolUse',conversationId:'agy-1',toolCall:{name:'invoke_subagent',args:{Prompt:'处理 nxref:msg:pending'}}},{age:8900}),
+    invoke(agyScript('async()=>new Promise(()=>{})'),{hookEventName:'PreToolUse',conversationId:'agy-1',toolCall:{name:'invoke_subagent',args:{Prompt:'普通任务'}}},{age:8900}),
+    invoke(agyScript('async()=>new Promise(()=>{})'),{hookEventName:'PreInvocation',conversationId:'agy-1',lastUserInput:'agybridge status'},{age:8900}),
+    invoke(agyScript('async()=>new Promise(()=>{})'),{hookEventName:'PostToolUse',conversationId:'agy-1',toolCall:{name:'invoke_subagent'}},{age:8900}),
+  ]);
+  assert.equal(denied.result.decision,'deny');assert.match(denied.result.reason,/nxref not expanded/);assert.equal('systemMessage' in denied.result,false);assert.ok(denied.wall<2000);
+  assert.deepEqual(allowed.result,{decision:'allow'});assert.equal('systemMessage' in allowed.result,false);
+  assert.equal(control.result.terminationBehavior,'terminate');assert.equal('systemMessage' in control.result,false);
+  assert.deepEqual(post.result,{});
+});

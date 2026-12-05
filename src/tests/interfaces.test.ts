@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { namespaceChanges } from '../install/setup.js';
-import { launchMode } from '../hosts/launch.js';
+import { launchMode, resumeThreadArgument } from '../hosts/launch.js';
 import { RpcClient } from '../ipc/rpc.js';
 import { AGY_PARTNER_INSTRUCTIONS, CODEX_PARTNER_INSTRUCTIONS } from '../integration/instructions.js';
 import { DeliveryError } from '../shared/errors.js';
@@ -57,7 +57,10 @@ test('命名空间配置保留其他 MCP 与 Code Mode 开关',()=>{
 });
 
 test('启动入口保留原生参数语义',()=>{
-  for(const flag of['--no-daemon','--worktree','--add-dir','--profile','-c'])assert.equal(launchMode([flag,'value']).mode,'native');
+  for(const flag of['--no-daemon','--worktree','--add-dir','--profile','-c','--env'])assert.equal(launchMode([flag,'value']).mode,'native');
+  assert.equal(launchMode(['--cloud','--env','prod','--remote','unix://custom.sock']).endpoint,'unix://custom.sock');
+  assert.equal(resumeThreadArgument(['--cloud','--env','prod','resume','00000000-0000-7000-8000-000000000002']),'00000000-0000-7000-8000-000000000002');
+  assert.equal(resumeThreadArgument(['--env','resume','00000000-0000-7000-8000-000000000002']),undefined);
   assert.equal(launchMode(['--model','gpt-6','任务']).mode,'native');
   assert.equal(launchMode(['resume','id']).mode,'native');
   assert.deepEqual(launchMode(['--remote','unix://custom.sock']),{mode:'remote',endpoint:'unix://custom.sock'});

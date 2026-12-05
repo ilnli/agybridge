@@ -10,23 +10,56 @@ export function configHookTrustMessage(configHome:string,human=false):string{
     :trustRequiredAdvice;
 }
 
-
-export function codexResumeCommand(sessionId:string,configHome?:string,platform:NodeJS.Platform=process.platform):string{
+export function codexResumeCommand(sessionId:string,configHome?:string,platform:NodeJS.Platform=process.platform,cwd?:string):string{
   const fallback=path.join(homedir(),'.codex'),win=platform==='win32';
   const same=(a:string,b:string)=>win?path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase():path.resolve(a)===path.resolve(b);
-  if(!configHome||same(configHome,fallback))return 'codex resume '+sessionId;
-  return win?`$env:CODEX_HOME='${configHome.replace(/'/g,"''")}'; codex resume ${sessionId}`:`CODEX_HOME='${configHome.replace(/'/g,"'\\''")}' codex resume ${sessionId}`;
+  const quote=(value:string)=>`'${value.replace(/'/g,win?"''":"'\\''")}'`;
+  const command=`codex${cwd?' --cd '+quote(cwd):''} resume ${sessionId}`;
+  if(!configHome||same(configHome,fallback))return command;
+  return win?`$env:CODEX_HOME=${quote(configHome)}; ${command}`:`CODEX_HOME=${quote(configHome)} ${command}`;
 }
 
 export type HookRefreshState='waiting_idle'|'restarting'|'blocked'|'held'|'bootstrap_required'|'service_outdated';
 export interface HookRefreshBlocker {pid:number;image?:string}
+
+export interface HookRefreshWorkBlocker {kind:string;thread_id:string;child_peer?:string;child_name?:string;process_id?:string;item_id?:string;command_name?:string;first_observed_at:number;count?:{observed:number;complete:boolean;scope:'thread'};verdict:'unverified'}
+
+const terminalWork=(work:HookRefreshWorkBlocker)=>work.kind==='root_terminal'||work.kind==='child_terminal';
+
+export const hookRefreshWorkBlocker=(raw:any):HookRefreshWorkBlocker|undefined=>
+  raw&&typeof raw.thread_id==='string'&&Number.isFinite(raw.first_observed_at)?raw:undefined;
+const blockedFor=(since:number,now:number,human:boolean)=>{
+  const minutes=Math.max(0,Math.floor((now-since)/60_000));
+  if(human)return minutes<1?'刚开始':minutes<60?`${minutes} 分钟`:minutes<2880?`${Math.floor(minutes/60)} 小时`:`${Math.floor(minutes/1440)} 天`;
+  return minutes<60?`${minutes}m`:minutes<2880?`${Math.floor(minutes/60)}h`:`${Math.floor(minutes/1440)}d`;
+};
+
+function workBlockerMessage(work:HookRefreshWorkBlocker,human:boolean,now:number):string{
+  const n=work.count&&work.count.observed>1?work.count.observed:1,atLeast=n>1&&work.count?.complete===false;
+  const command=work.command_name?` ${work.command_name}`:'';
+  const age=blockedFor(work.first_observed_at,now,human);
+  if(human){
+    const owner=work.kind==='child_terminal'?`子代理${work.child_name?`「${work.child_name}」`:''}的`:'自己的';
+    const tasks=n>1?`${atLeast?'至少 ':''}${n} 个后台终端任务${command?`（其中一个是${command}）`:''}`:`后台终端任务${command?`${command} `:''}`;
+    return `这个后台 Codex 要等${owner}${tasks}结束才能自动重启：Codex 记录它${n>1?'们':''}还没结束（agybridge 已经等了${age==='刚开始'?'一会儿':` ${age}`}），但它${n>1?'们':''}是不是真的还在运行核实不了。agybridge 不会去结束${n>1?'它们':'它'}，结束后会自己重试，投递不受影响。`;
+  }
+  const owner=work.kind==='child_terminal'?`child${work.child_name?` ${work.child_name}`:''}`:'own';
+  return `auto-restart of this bg codex waits for ${owner} bg terminal${n>1?`s (${atLeast?'>=':''}${n})`:''}${command} to end: codex says not exited, OS liveness unverified, blocking ${age}; agybridge never ends it; retries itself; delivery unaffected`;
+}
 const imageName=(image:string)=>image.split(/[\\/]/).pop()||image;
 const blockerName=(blocker:HookRefreshBlocker,human:boolean)=>human
   ?`进程 ${blocker.pid}${blocker.image?`（${imageName(blocker.image)}）`:''}`
   :`PID ${blocker.pid}${blocker.image?` (${imageName(blocker.image)})`:''}`;
 
+export const unpairCommand=(memberId:string)=>`agybridge unpair --member ${memberId}`;
+export function exitWaitingStep(command:string,human=true):string{
+  return human?`运行 ${command} 解除这个配对、不再等它：原会话和历史都保留；还没发出的消息会作废（记录保留），发送结果不明的标成待核对；旧后台空闲时会被结束，确认不了的进程会保留。之后可以再选新的搭档。`
+    :`to stop waiting, user runs ${command} (unpairs; original session/history kept; unsent msgs expire, uncertain stay unknown; idle old bg may be retired; a new partner can be chosen afterwards)`;
+}
 
-export function hookRefreshMessage(state:HookRefreshState,command:string,human=false,blocker?:HookRefreshBlocker,reason?:string):string{
+
+export function hookRefreshMessage(state:HookRefreshState,command:string,human=false,blocker?:HookRefreshBlocker,reason?:string,work?:HookRefreshWorkBlocker,now=Date.now()):string{
+  if(work&&terminalWork(work)&&(state==='blocked'||state==='waiting_idle'))return workBlockerMessage(work,human,now);
   if(state==='restarting')return human
     ?'正在按原会话重启这个后台 Codex，加载更新后的插件（会话和历史保留，期间的消息排队等它重启好再送）。'
     :'agybridge restarting this bg codex (same session) to load updated plugin; msgs queued meanwhile; wait';
@@ -38,8 +71,12 @@ export function hookRefreshMessage(state:HookRefreshState,command:string,human=f
     :(human
       ?`没法确认这个后台 Codex 能安全重启（${reason||'空闲状态或运行条件核验不了'}），所以没有自动重启；状态变化后 agybridge 会再试，投递不受影响。`+(command?`也可以等它空闲后在 Codex 之外的终端运行 ${command}。`:'')
       :`auto-restart of this bg codex not attempted: could not verify it is idle/safe to restart${reason?` (${reason})`:''}; retries when state changes; delivery unaffected`+(command?`; tell user: to refresh now, run ${command} outside codex when idle; don't run it yourself`:''));
+
+  if(state==='held'&&command.startsWith('agybridge unpair'))return human
+    ?'这个后台 Codex 暂时还不能按原来的设置恢复，已暂停给它投递，消息保留着；agybridge 不会换别的设置硬接，会继续自动重试，原因修好（比如把配置改回来）后会自动恢复。不想等的话，'+exitWaitingStep(command)
+    :'bg codex cannot resume with its original settings yet; delivery held (msgs kept); never relaxed; keeps retrying, auto-resumes once cause fixed (eg config restored); '+exitWaitingStep(command,false)+"; don't run it yourself";
   if(state==='held')return human
-    ?'这个后台 Codex 的自动重启没能确认完成，已暂停给它投递，消息都保留着，确认结果后自动恢复。'+(command?`等它空闲后在 Codex 之外的终端运行 ${command}，或查看 agybridge status。`:'运行 agybridge status 查看要执行的命令。')
+    ?'这个后台 Codex 的自动重启没能确认完成，已暂停给它投递，消息都保留着，核实结果或原因修好后会自动恢复。'+(command?`等它空闲后在 Codex 之外的终端运行 ${command}，或查看 agybridge status。`:'运行 agybridge status 查看要执行的命令。')
     :'auto-restart of this bg codex not confirmed; delivery held (msgs kept) until restart result verified; tell user: '+(command?`when idle run ${command} outside codex, or check agybridge status`:'check agybridge status for the command')+"; don't retry yourself";
 
   if(state==='service_outdated'){command||='agybridge update';return human
@@ -59,13 +96,26 @@ export function hookOpenRestartNotice(human=true):string{
     :'hooks trusted on disk but this bg session runs old snapshot; restarting it (same session) before opening';
 }
 
-export type HookRefreshUnavailableReason='records_invalid'|'attempts_invalid';
-
+export type HookRefreshUnavailableReason='records_invalid'|'attempts_invalid'|'user_records_invalid'|'user_records_quarantined'|'user_records_busy';
+const unavailableReasons=new Set<unknown>(['attempts_invalid','user_records_invalid','user_records_quarantined','user_records_busy']);
+export const hookRefreshUnavailableReason=(reason:unknown):HookRefreshUnavailableReason=>unavailableReasons.has(reason)?reason as HookRefreshUnavailableReason:'records_invalid';
+const staleFallback=(human:boolean)=>human
+  ?'哪个窗口一直报“plugin contents changed; hook approval required”：独立窗口等它空闲后退出再恢复原会话；在 Codex 共用后台里运行的窗口，可能还要等后台本身重新加载或重启（agybridge 不会替你操作）。'
+  :'if a user window keeps showing "plugin contents changed; hook approval required", tell user: standalone window -> exit when idle, resume same session; window in codex shared backend -> may also need that backend reloaded/restarted by user (agybridge won\'t)';
 export function hookRefreshUnavailableMessage(reason:HookRefreshUnavailableReason,file:string,human=false,archiveKey?:string):string{
 
   if(reason==='attempts_invalid'){const where=archiveKey?(human?`${file}（记录 ${archiveKey}）`:`${file} (key ${archiveKey})`):file;return human
     ?`agybridge 的 Codex 自动重启记录损坏，原内容保留在 ${where}。为安全已暂停给相关后台 Codex 投递，消息都保留着：等它们空闲后，按 agybridge status 里每个后台给出的命令在 Codex 之外的终端各运行一次，完成后自动恢复投递。`
     :`codex auto-restart state corrupt; original state kept at ${where}; delivery to affected bg codex held, msgs kept; tell user: when idle run each member's command from agybridge status outside codex; don't retry yourself`;}
+  if(reason==='user_records_invalid')return human
+    ?`agybridge 记录“插件更新或信任之前就开着的你自己的 Codex 窗口”的文件有部分读不了（${file}），旧窗口清单可能不全，文件原样保留；后台 Codex 的自动重启和消息投递不受影响。${staleFallback(true)}`
+    :`part of agybridge records of user's pre-update codex windows unreadable (${file}); stale-window list may be incomplete; file kept; bg auto-restart + delivery unaffected; ${staleFallback(false)}`;
+  if(reason==='user_records_quarantined')return human
+    ?`agybridge 把一条读不了的旧窗口记录另存到了 ${file}，旧窗口清单可能漏掉个别窗口；后台 Codex 的自动重启和消息投递不受影响。${staleFallback(true)}确认不需要这个文件后把它删掉，这条提示就会消失。`
+    :`one unreadable record of user's pre-update codex windows set aside at ${file}; stale-window list may miss some windows; bg auto-restart + delivery unaffected; ${staleFallback(false)}; notice clears once user deletes that file (tell user, don't delete it yourself)`;
+  if(reason==='user_records_busy')return human
+    ?`agybridge 记录你自己旧 Codex 窗口的文件（${file}）被占用了较长时间，旧窗口清单暂时没法更新（可能还列着已关掉的窗口，或漏掉新的）；后台 Codex 的自动重启和消息投递不受影响。占用解除后会自动恢复；一直不恢复的话，看看是不是有别的程序一直打开着这个文件。`
+    :`agybridge records of user's pre-update codex windows locked for a long time (${file}); stale-window list not updating (may show closed windows or miss new ones); bg auto-restart + delivery unaffected; recovers by itself once released; if it persists, tell user another program may hold that file`;
   return human
     ?`agybridge 读不了 Codex 插件刷新记录（${file}），后台 Codex 的自动重启已停用，记录原样保留，消息投递不受影响。插件更新后要让后台 Codex 用上新插件：等它空闲后在 Codex 之外的终端运行 agybridge restart codex --member <成员ID>（成员 ID 见 agybridge status）。`
     :`codex hooks refresh records unreadable (${file}); auto-restart off, file kept, delivery unaffected; tell user: to load updated plugin, when bg codex idle run agybridge restart codex --member <id> outside codex`;
@@ -79,7 +129,30 @@ export function mcpCleanupMessage(processes:readonly {pid:number;image?:string}[
     :`after bg codex restart, exit of old MCP process(es) ${list} not confirmed (may still run); agybridge could not safely end them; info only, user may end them if unneeded`;
 }
 
-
+export type UserWindowRecovery='resume_window'|'unload_then_resume'|'reload_backend_then_resume';
+export interface StaleUserWindow {name:string;cwd?:string;session_id?:string;pid?:number;certainty:'possible'|'confirmed';recovery:UserWindowRecovery;resume_command?:string}
+const resumeTail=(window:StaleUserWindow,human:boolean)=>window.resume_command
+  ?(human?`运行 ${window.resume_command}`:`run ${window.resume_command}`)
+  :window.session_id?(human?`按会话 ID ${window.session_id} 恢复`:`resume session ${window.session_id}`):(human?'恢复原会话':'resume same session');
+const windowStep=(window:StaleUserWindow,human:boolean)=>{
+  const tail=resumeTail(window,human);
+  const backend=window.pid?(human?`（后台进程 ${window.pid}）`:` (backend pid ${window.pid})`):'';
+  const lifetime=human?`这条提示要等这个后台进程${window.pid?` ${window.pid} `:''}结束才会消失`:`this notice stays until that backend process${window.pid?` ${window.pid}`:''} ends`;
+  if(window.recovery==='unload_then_resume')return human?`退出这个窗口，等 Codex 共用后台卸载这个会话（要它空闲、且没有别的窗口或程序还连着）后再${tail}，一般就不再报错；恢复后还报错说明还没卸载，稍后再试。${lifetime}`:`exit it; codex shared backend unloads the session only when idle with no other client attached; after unload ${tail}, usually stops the error; still failing -> not unloaded yet, retry later; ${lifetime}`;
+  if(window.recovery==='reload_backend_then_resume')return human?`它在 Codex 的共用后台${backend}里运行，后台本身重新加载或重启后才会用上新插件，agybridge 不会替你操作：等这个后台上的工作都可以中断时，由你重启这个后台，再${tail}（后台进程结束后这条提示自动消失）`:`runs in codex shared backend${backend}; only reloading/restarting that backend picks up the new plugin; agybridge won't do it; when all its work can stop, user restarts that backend, then ${tail}; notice clears when that backend process ends`;
+  return human?`等它空闲后退出，再${tail}`:`when idle exit, then ${tail}`;
+};
+export const configHomeKey=(home:string,platform:NodeJS.Platform=process.platform)=>{const value=path.resolve(home);return platform==='win32'?value.toLowerCase():value;};
+export const isStaleUserWindows=(issue:any):boolean=>issue?.scope==='config'&&issue?.code==='hooks_restart_required'&&typeof issue.config_home==='string'&&Array.isArray(issue.user_windows)&&issue.user_windows.length>0;
+export function staleUserWindowsMessage(configHome:string,trust:'required'|'trusted'|'unknown',windows:readonly StaleUserWindow[],human=false):string{
+  if(human){
+    const head=`Codex 配置目录 ${configHome} 下，你自己开的 ${windows.length} 个 Codex 窗口在插件更新或信任之前就已打开，还在用旧版 hooks 的会一直报“plugin contents changed; hook approval required”，在窗口里再信任一次也没用，要逐个退出再恢复`+(trust==='required'?'；先在 /hooks 里信任 agybridge，再按下面处理':'')+'（agybridge 不会动这些窗口）：';
+    return [head,...windows.map(window=>`- 「${window.name}」${window.cwd?`（${window.cwd}）`:''}${window.certainty==='possible'?'可能还在用旧版 hooks（没报这个错就不用管）':'还在用旧版 hooks'}：${windowStep(window,true)}。`)].join('\n');
+  }
+  const possible=windows.some(window=>window.certainty==='possible');
+  return `user's own codex windows (config ${configHome}) opened before agybridge plugin change or hooks trust: hooks fail ("plugin contents changed; hook approval required") until each restarts${trust==='required'?'; user must re-trust hooks in /hooks first':''}${possible?' (possible = inferred, may be fine)':''}; agybridge won't touch them; tell user per window, don't run yourself: `
+    +windows.map(window=>`${window.name}${window.cwd?` (${window.cwd})`:''}${window.certainty==='possible'?' [possible]':''}: ${windowStep(window,false)}`).join('; ');
+}
 export function userWindowReloadText(windows:{name:string;session_id?:string;resume_command?:string}[]):string|undefined{
   if(!windows.length)return;
   return '你自己开的 Codex 窗口：先信任 hooks，再把每个窗口退出后恢复原会话，否则 hook 会一直报“plugin contents changed; hook approval required”：'

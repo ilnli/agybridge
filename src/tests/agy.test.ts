@@ -902,3 +902,103 @@ test('detectAgySubagentLineage 识别转录头部与 conversation_summaries.db �
   assert.deepEqual(detectAgySubagentLineage({conversationId:'child-db',configHome:home}),{isSubagent:true,parentId:'root-1'});
   assert.deepEqual(detectAgySubagentLineage({conversationId:'root-db',configHome:home}),{isSubagent:false});
 });
+
+test('AcpClient 保留 AGY 1.5.23+ JSON-RPC 错误码（-32602/-32002），无错误码时兼容回退 acp_error',async t=>{
+  const script=`
+    import { createInterface } from 'node:readline';
+    const rl = createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      if (!line.trim()) return;
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'session/set_config_option') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32602, message: 'unknown model ' + params.value } }) + '\\n');
+      } else if (method === 'session/resume') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32002, message: 'session not found' } }) + '\\n');
+      } else {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { message: 'legacy error without code' } }) + '\\n');
+      }
+    });
+  `;
+  const child=spawn(process.execPath,['--input-type=module','-e',script],{stdio:'pipe'});
+  const closed=once(child,'close'),client=new AcpClient(child);
+  t.after(async()=>{client.close();await closed;});
+  await assert.rejects(client.setConfigOption('s1','model','gemini-4-neon'),{code:'-32602',uncertain:false});
+  await assert.rejects(client.resumeSession({sessionId:'missing',cwd:process.cwd()}),{code:'-32002',uncertain:false});
+  await assert.rejects(client.initialize(),{code:'acp_error',uncertain:false});
+});
+
+test('AgyAdapter 兼容旧版 session/load 回退、新版 -32002 映射 session_not_found 与可选 autoReview 权限原因',async t=>{
+  const home=temporary(t);
+  const runFakeAcp=async(mode:'legacy-load'|'missing-32002'|'autoreview')=>{
+    const script=`
+      import { createInterface } from 'node:readline';
+      const rl = createInterface({ input: process.stdin });
+      rl.on('line', line => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        const { id, method, params } = msg;
+        if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) return;
+        if (method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 1 } }) + '\\n');
+        } else if (method === 'session/resume') {
+          const code = ${JSON.stringify(mode)} === 'legacy-load' ? -32601 : -32002;
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message: code === -32601 ? 'method not found' : 'resource not found' } }) + '\\n');
+        } else if (method === 'session/load') {
+          if (${JSON.stringify(mode)} === 'missing-32002') {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32002, message: 'resource not found' } }) + '\\n');
+          } else {
+            process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { sessionId: params.sessionId, configOptions: [{ id: 'model', currentValue: 'gemini-4-neon' }] } }) + '\\n');
+          }
+        } else if (method === 'session/new') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { sessionId: 'acp-ar-1', configOptions: [{ id: 'model', currentValue: 'gemini-4-neon' }] } }) + '\\n');
+        } else if (method === 'session/prompt') {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: 99,
+            method: 'session/request_permission',
+            params: {
+              sessionId: params.sessionId,
+              toolCall: { toolCallId: 'tc-ar', title: 'run_command' },
+              options: [{ optionId: 'allow-once', kind: 'allow_once' }],
+              _meta: { antigravity: { autoReview: { trigger: 'shell_network', reason: 'curl external host' } } },
+            },
+          }) + '\\n');
+        } else if (id !== undefined) {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: {} }) + '\\n');
+        }
+      });
+    `;
+    const scriptFile=path.join(home,`fake-acp-${mode}.mjs`);
+    writeFileSync(scriptFile,script,'utf8');
+    const config:BridgeConfig={...DEFAULT_CONFIG,agyHome:home,agyCommand:[process.execPath,scriptFile]};
+    const adapter=new AgyAdapter(config,home);
+    t.after(()=>adapter.close());
+    return adapter;
+  };
+  const peer:Peer={id:'p-1',host:'agy',name:'AGY',cwd:home,sessionId:'conv-legacy',kind:'root',parentId:null,owner:'nxbridge',permission:'prompting',state:'offline',enabled:true,updatedAt:1};
+
+  // 1. Older AGY (-32601 on session/resume) falls back cleanly to session/load
+  const legacy=await runFakeAcp('legacy-load');
+  const loaded=await legacy.wake(peer);
+  assert.equal(loaded.sessionId,'conv-legacy');
+
+  // 2. Newer AGY 1.5.20+/1.5.23+ (-32002 on resume & load) maps to deterministic session_not_found
+  const missing=await runFakeAcp('missing-32002');
+  await assert.rejects(missing.wake(peer),{code:'session_not_found'});
+
+  // 3. Newer AGY 1.5.25 _meta.antigravity.autoReview surfaces trigger/reason in needsHuman
+  const ar=await runFakeAcp('autoreview');
+  const created=await ar.create({...peer,sessionId:null},undefined,'prompting');
+  const activePeer={...peer,sessionId:created.sessionId,state:'ready' as const};
+  const sawNeedsHuman=new Promise<void>(resolve=>ar.on('state',(_sid,state)=>{if(state==='needsHuman')resolve();}));
+  const diagnostics:string[]=[];
+  ar.on('diagnostic',text=>diagnostics.push(text));
+  await ar.deliver(activePeer,{...created.endpoint,peerId:peer.id,active:true,seenAt:Date.now()},{
+    id:'m1',pairId:'pair-1',from:'x',to:peer.id,inReplyTo:null,via:null,callId:'c1',body:'hi',state:'sending',
+    attempts:1,createdAt:1,updatedAt:1,evidence:null,error:null,replyExpected:false,
+  },activePeer);
+  await sawNeedsHuman;
+  const req=ar.healthOf(peer.id)?.humanRequests?.[0];
+  assert.equal(req?.title,'run_command (shell_network: curl external host)');
+  assert.ok(diagnostics.some(line=>line.includes('run_command (shell_network: curl external host)')));
+});

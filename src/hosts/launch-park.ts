@@ -13,6 +13,14 @@ export { deterministicLaunchFailure } from './launch-failure.js';
 
 export interface LaunchPark {code:string;fingerprint:string;configHome?:string;proof?:{executable?:string;profileId?:string}}
 const fileStamp=(file:string|undefined)=>{if(!file)return null;try{const s=statSync(file);return[file,s.size,s.mtimeMs];}catch{return[file,'missing'];}};
+const codexConfigInputs=(home:string,cwd:string)=>{
+  const files=[fileStamp(path.join(home,'config.toml'))];
+  for(let directory=path.resolve(cwd);;directory=path.dirname(directory)){
+    files.push(fileStamp(path.join(directory,'.codex','config.toml')));
+    if(path.dirname(directory)===directory)break;
+  }
+  return files;
+};
 
 export function launchInputFingerprint(home:string,config:BridgeConfig,peer:Pick<Peer,'host'|'sessionId'|'cwd'>,configHome:string,proof:{executable?:string;profileId?:string}={}):string{
   const state=profileState(home),all=[...(state.observations??[]),...state.profiles].filter(value=>value.host===peer.host&&sameDirectory(value.configHome,configHome));
@@ -22,7 +30,7 @@ export function launchInputFingerprint(home:string,config:BridgeConfig,peer:Pick
   let history:unknown;try{history=fileStamp(peer.sessionId?sessionEvidenceFile(peer.host,configHome,peer.sessionId):undefined);}catch(error){history=[(error as {code?:string}).code??'history_unavailable'];}
   const successors=executables.map(value=>desktopHostImages(value,peer.host)).map(value=>value?[value.version,value.images.map(executableStamp)]:null);
   const present=(directory:string)=>{try{return statSync(directory).isDirectory();}catch{return false;}};
-  const configStamp=peer.host==='codex'?fileStamp(path.join(configHome,'config.toml')):[fileStamp(path.join(configHome,'config','config.json')),...AGY_APP_DATA_SUBDIRS.map(name=>fileStamp(path.join(configHome,name,'settings.json')))];
+  const configStamp=peer.host==='codex'?codexConfigInputs(configHome,peer.cwd):[fileStamp(path.join(configHome,'config','config.json')),...AGY_APP_DATA_SUBDIRS.map(name=>fileStamp(path.join(configHome,name,'settings.json')))];
   const input=[peer.host,peer.sessionId,peer.cwd,configHome,pinHome,binary,command,[proof.executable,proof.profileId],present(peer.cwd),present(configHome),records.map(value=>[value.id,value.exe,value.version,value.capturedAt]),executables.flatMap(value=>[executableStamp(value),executableStamp(relaunchHostImage(value,peer.host))]),successors,history,configStamp,fileStamp(path.join(configHome,'settings.json')),fileStamp(path.join(home,'run','background-state.json'))];
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
 }
