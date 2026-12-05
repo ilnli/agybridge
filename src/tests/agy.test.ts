@@ -13,6 +13,7 @@ import { DEFAULT_CONFIG } from '../config/defaults.js';
 import { AGY_WAKE_NOTICE, type Peer, type BridgeConfig } from '../types.js';
 import { hook as runHook } from '../integration/hooks/hook-control.js';
 import { hookContextMatches } from '../integration/hooks/session-bindings.js';
+import { DeliveryError } from '../shared/errors.js';
 
 const FAKE_ACP_SCRIPT = `
 import { createInterface } from 'node:readline';
@@ -875,6 +876,29 @@ test('AGY 同进程子代理触发 SessionStart/PreInvocation/Stop 时不抢占�
   assert.match(codexReceived.messages[0]!.message,/子代理扫描完成：共 3 处改动点。/);
 });
 
+test('AGY 原生根会话证据优先于同窗口旧会话的子代理启动记录',async t=>{
+  const f=foregroundPair(t),endpoint=f.store.endpoint(f.a.id)!,home=endpoint.configHome!;
+  const runtime={pid:endpoint.pid!,procStart:endpoint.procStart!,acp:false};
+  const call=async <T>(method:string,params?:unknown)=>await f.broker.dispatch(method,params) as T;
+  const execHook=(conversationId:string,hookEventName:string,extra:Record<string,unknown>={})=>runHook(
+    'agy',{conversationId,hookEventName,...extra},()=>{},{home,agy:{configHome:home,identity:runtime},call,startedAt:Date.now()},
+  );
+
+  await execHook('c','SessionStart');
+  for(const source of ['hook','mcp'] as const){
+    const before=f.store.bindings.current(f.a.id)!;
+    await execHook(before.sessionId,'PreToolUse',{toolCall:{id:`spawn-${source}`,name:'invoke_subagent',args:{Prompt:'scan codebase'}}});
+    const conversationId=`new-root-${source}`;
+    if(source==='hook')await execHook(conversationId,'SessionStart',{rootConversationId:conversationId});
+    else{
+      const identity=agyMcpIdentity({'antigravity.google/conversation_id':conversationId,'antigravity.google/root_conversation_id':conversationId},home,runtime,home);
+      await call('mcp.register',identity.registration);
+    }
+    assert.equal(f.store.find('agy',conversationId)?.kind,'root');
+    assert.equal(f.store.bindings.current(f.a.id)?.sessionId,conversationId);
+  }
+});
+
 test('detectAgySubagentLineage 识别转录头部与 conversation_summaries.db 并区分真实用户根会话',async t=>{
   const home=temporary(t),appData=path.join(home,'antigravity-cli');
   mkdirSync(appData,{recursive:true});
@@ -1001,4 +1025,17 @@ test('AgyAdapter 兼容旧版 session/load 回退、新版 -32002 映射 session
   const req=ar.healthOf(peer.id)?.humanRequests?.[0];
   assert.equal(req?.title,'run_command (shell_network: curl external host)');
   assert.ok(diagnostics.some(line=>line.includes('run_command (shell_network: curl external host)')));
+});
+
+test('AgyAdapter 保留 session/resume 的 -32002，即使 session/load 不受支持',async t=>{
+  const home=temporary(t),adapter=new AgyAdapter({...DEFAULT_CONFIG,agyHome:home},home);
+  const client={
+    initialize:async()=>({protocolVersion:1}),
+    resumeSession:async()=>{throw new DeliveryError('-32002','resource not found');},
+    loadSession:async()=>{throw new DeliveryError('-32601','method not found');},
+    close:()=>{},
+  };
+  t.mock.method(adapter as unknown as {spawnClient:()=>Promise<unknown>},'spawnClient',async()=>({client,configHome:home}));
+  const peer:Peer={id:'p-1',host:'agy',name:'AGY',cwd:home,sessionId:'missing-session',kind:'root',parentId:null,owner:'nxbridge',permission:'prompting',state:'offline',updatedAt:1};
+  await assert.rejects(adapter.wake(peer),{code:'session_not_found',message:'resource not found'});
 });

@@ -645,6 +645,7 @@ export class Broker {
   }
 
   private resolveAgySubagentRegistration(input:RegisterInput):{parentId?:string}|undefined{
+    if(input.kind==='root'&&input.agyRootConfirmed)return;
     const sameSession=this.store.peers().filter(peer=>peer.host==='agy'&&peer.sessionId===input.sessionId);
     const existingChild=sameSession.find(peer=>peer.kind==='subagent');
     if(existingChild)return{parentId:existingChild.parentId??input.parentId};
@@ -2730,7 +2731,7 @@ export class Broker {
         return registerPendingCodex(this.store,p);
       }
       case'mcp.register':{
-        const {context_key,agyLs,...registration}=mcpRegisterSchema.parse(raw),input:RegisterInput={...registration,...(context_key?{hookContextKey:context_key}:{})};
+        const {context_key,agyLs,...registration}=mcpRegisterSchema.extend({agyRootConfirmed:z.literal(true).optional()}).parse(raw),input:RegisterInput={...registration,...(context_key?{hookContextKey:context_key}:{})};
         if(input.host==='agy'&&agyLs){
           this.agyConversations.observe({pid:input.endpoint.pid,procStart:input.endpoint.procStart,sessionId:input.sessionId,ls:agyLs});
           const paired=this.store.peers().find(p=>p.host==='agy'&&p.sessionId===input.sessionId&&this.store.pairFor(p.id));

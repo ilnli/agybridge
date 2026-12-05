@@ -59,11 +59,15 @@ function nonEmptyString(value:unknown):string|undefined{
   return typeof value==='string'&&value.length>0?value:undefined;
 }
 
+function agyHookRootId(input:Record<string,unknown>):string|undefined{
+  return nonEmptyString(input.rootConversationId)??nonEmptyString(input.root_conversation_id);
+}
+
 export function agyInputSubagentLineage(input:Record<string,unknown>,conversationId:string):{parentId?:string}|undefined{
   const parentId=nonEmptyString(input.parentConversationId)??nonEmptyString(input.parent_conversation_id);
   if(parentId&&parentId!==conversationId)return{parentId};
-  const rootId=nonEmptyString(input.rootConversationId)??nonEmptyString(input.root_conversation_id);
-  if(rootId&&rootId!==conversationId)return{parentId:rootId};
+  const rootId=agyHookRootId(input);
+  if(rootId)return rootId===conversationId?undefined:{parentId:rootId};
   if(input.startedByAgent===true||input.started_by_agent===true||Boolean(nonEmptyString(input.agentName)??nonEmptyString(input.agent_name)))return{};
   return undefined;
 }
@@ -164,13 +168,11 @@ export function agyMcpIdentity(
         ?meta.sessionId
         :undefined;
   if(!conversationId)throw new BridgeError('unverified_identity','宿主未提供有效的 AGY conversation_id。');
-  const rootId=typeof meta['antigravity.google/root_conversation_id']==='string'&&meta['antigravity.google/root_conversation_id']
-    ?meta['antigravity.google/root_conversation_id']
-    :conversationId;
+  const rootId=nonEmptyString(meta['antigravity.google/root_conversation_id']);
   const reportedDir=meta['antigravity.google/artifacts_dir'];
   const artifactsDirFallback=typeof reportedDir!=='string'||!reportedDir;
   const artifactsDir=artifactsDirFallback?agyArtifactsDir(configHome,conversationId):reportedDir;
-  const isSubagent=rootId!==conversationId;
+  const isSubagent=rootId!==undefined&&rootId!==conversationId;
   const mode=runtime.acp?'agy-acp':'agy-tui';
   const transcriptPath=transcriptIn(artifactsDir);
   return{
@@ -187,6 +189,7 @@ export function agyMcpIdentity(
       name:'AGY',
       kind:isSubagent?'subagent':'root',
       ...(isSubagent?{parentId:rootId}:{}),
+      ...(rootId===conversationId?{agyRootConfirmed:true as const}:{}),
       permission:'unknown',
       replyContract:1,
       artifactsDirFallback,transcriptPathFallback:true,
@@ -235,6 +238,7 @@ export function agyHookRegistration(
     name:'AGY',
     kind:subagent?'subagent':'root',
     ...(subagent?.parentId?{parentId:subagent.parentId}:{}),
+    ...(!subagent&&agyHookRootId(input)===conversationId?{agyRootConfirmed:true as const}:{}),
     permission:'unknown',
     ...(model?{model}:{}),
     replyContract:1,

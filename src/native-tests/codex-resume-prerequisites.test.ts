@@ -14,7 +14,7 @@ test('原生启动配置在默认提供方可用时仍拒绝缺失的原提供�
   const cwd = path.join(home, 'project');
   mkdirSync(configHome);
   mkdirSync(cwd);
-  const codexBinary = process.env.NXBRIDGE_TEST_CODEX_BINARY;
+  const codexBinary = process.env.AGYBRIDGE_TEST_CODEX_BINARY ?? process.env.NXBRIDGE_TEST_CODEX_BINARY;
   const launch = selectHostLaunch('codex', { ...DEFAULT_CONFIG, codexHome: configHome, codexBinary }, { home, cwd });
   const profile: SessionProfile = {
     sessionId: 'probe-only', offset: 30, complete: true, verified: true, meta: {},

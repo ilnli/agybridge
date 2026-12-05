@@ -133,6 +133,7 @@ export interface RegisterInput {
   name?: string;
   kind?: Peer['kind'];
   parentId?: string;
+  agyRootConfirmed?: true;
   permission?: PermissionClass;
   state?: PeerState;
   boundaryStartedAt?: number;

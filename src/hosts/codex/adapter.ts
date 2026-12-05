@@ -1221,7 +1221,7 @@ export class CodexAdapter extends EventEmitter {
     const runtime=runtimeFor(this.home,{endpoint:endpoint.address})?.value;
     if(!runtime)throw new BridgeError('runtime_missing','找不到这个后台 Codex 可以核对的运行记录。');
     return codexHookRestartReadiness(await this.connect(endpoint.address),peer.sessionId!,{
-      home:this.home,runtime,guard:()=>{this.requireMember(peer.id);if(this.handoffPaused)throw new BridgeError('handoff_retry','nxbridge 后台服务正在交接，这次没有重启后台 Codex。');},
+      home:this.home,runtime,guard:()=>{this.requireMember(peer.id);if(this.handoffPaused)throw new BridgeError('handoff_retry','agybridge 后台服务正在交接，这次没有重启后台 Codex。');},
       childControl:(rpc,method,id,beforeSend,timeout)=>this.readChildWork(rpc,runtime,peer,endpoint,method,id,beforeSend,timeout),
     });
   }

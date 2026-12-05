@@ -25,7 +25,8 @@ try{
   for(const dir of [home,codexhome,agyhome])mkdirSync(dir,{recursive:true});
   Object.assign(process.env,{AGYBRIDGE_HOME:home,CODEX_HOME:codexhome,AGY_HOME:agyhome,OPENAI_API_KEY:'isolated-local-only'});
   stage({phase:'原生 daemon 隔离验收',platform:process.platform,root});
-  const config={...DEFAULT_CONFIG,codexHome:codexhome,agyHome:agyhome,...(process.env.NXBRIDGE_TEST_CODEX_BINARY?{codexBinary:process.env.NXBRIDGE_TEST_CODEX_BINARY}:{})};
+  const codexBinary=process.env.AGYBRIDGE_TEST_CODEX_BINARY??process.env.NXBRIDGE_TEST_CODEX_BINARY;
+  const config={...DEFAULT_CONFIG,codexHome:codexhome,agyHome:agyhome,...(codexBinary?{codexBinary}:{})};
   writeFileSync(path.join(home,'config.json'),JSON.stringify({...config,implicit:'never',compatibilityWake:'strict'}),'utf8');
   const codexVersion=(await runCli('codex',['--version'],{config,home})).trim().replace(/^codex-cli\s+/,'');
   const sourceCatalog=path.join(homedir(),'.codex','.tmp');

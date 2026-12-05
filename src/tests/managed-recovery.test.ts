@@ -401,6 +401,7 @@ test('远程接管支持 resume --last 和选择器；活窗口的周期检查�
     ['agy','-r=agy-conv-1'],
   ])assert.equal(foregroundMatchesTakeover(agyLease,'agy',args),true,JSON.stringify(args));
   assert.equal(foregroundMatchesTakeover(agyLease,'agy',['agy','-r','other-conv']),false);
+  assert.equal(foregroundMatchesTakeover(agyLease,'agy',['agy','-r','other-conv','--prompt-interactive','agy-conv-1']),false);
   assert.equal(foregroundMatchesTakeover(agyLease,'codex',['codex','-r','agy-conv-1']),false);
   leases.claim(f.x.id,lease.id,{pid:123,procStart:'foreground'});
   for(let tick=0;tick<3;tick++)assert.equal(await leases.returned(f.x.id,lease.id),false);

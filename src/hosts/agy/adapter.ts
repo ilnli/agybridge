@@ -386,8 +386,8 @@ export class AgyAdapter extends EventEmitter {
         try{
           resumed=await spawned.client.loadSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers});
         }catch(loadError){
-          const code=String((loadError as {code?:unknown})?.code??(resumeError as {code?:unknown})?.code??'');
-          if(code==='-32002')throw new BridgeError('session_not_found',describeError(loadError));
+          const missing=[resumeError,loadError].find(error=>error instanceof BridgeError&&error.code==='-32002');
+          if(missing)throw new BridgeError('session_not_found',describeError(missing));
           throw loadError;
         }
       }
