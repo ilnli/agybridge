@@ -27,7 +27,7 @@ const registrationDelay=Number(process.env.NXBRIDGE_TEST_MCP_REGISTER_DELAY_MS??
 test(registrationDelay?'官方 Codex MCP 注册延迟：真实配置和发信不在身份核验前丢失':'官方 Codex never：真实配置工具、可信根确认、工具投递/队列/V1 子代理隔离与所有者一致',async t=>{
   const temp=temporaryDirectory(),directory=temp.directory,home=path.join(directory,'bridge'),codexhome=path.join(directory,'codex'),hooklog=path.join(directory,'hook.jsonl');
   mkdirSync(home);mkdirSync(codexhome);
-  const config={...DEFAULT_CONFIG,implicit:'never' as const,compatibilityWake:'strict' as const,codexHome:codexhome,...(process.env.NXBRIDGE_TEST_CODEX_BINARY?{codexBinary:process.env.NXBRIDGE_TEST_CODEX_BINARY}:{})};
+  const config={...DEFAULT_CONFIG,implicit:'never' as const,compatibilityWake:'strict' as const,codexSubagents:'host' as const,codexHome:codexhome,...(process.env.NXBRIDGE_TEST_CODEX_BINARY?{codexBinary:process.env.NXBRIDGE_TEST_CODEX_BINARY}:{})};
   writeFileSync(path.join(home,'config.json'),JSON.stringify(config),'utf8');
   const env={AGYBRIDGE_HOME:home,CODEX_HOME:codexhome,AGY_HOME:path.join(directory,'agy')},restoreEnvironment=overrideEnvironment(env);
   const registrationLog=path.join(directory,'mcp-registration.jsonl');

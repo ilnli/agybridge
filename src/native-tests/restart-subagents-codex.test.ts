@@ -79,8 +79,11 @@ test('原生冷恢复回执丢失后，必须等待同一根线程卸载才限�
   await wait(()=>childStarted&&completed.has(turn.turn.id)&&store.peer(root.id).state==='ready');
   assert.ok(spawnResult,'原生子代理的启动结果必须进入根会话');
   await assert.rejects(broker.dispatch('codex.restart',{}),{code:'subagent_active'});assert.equal(liveProcess(runtime.pid!),true);
+  const parsedSpawn=JSON.parse(spawnResult);
+  const loadedBeforeRelease=(await rpc.request('thread/loaded/list',{limit:100})).data as string[];
+  const childId:string|undefined=typeof parsedSpawn?.agent_id==='string'&&parsedSpawn.agent_id?parsedSpawn.agent_id:loadedBeforeRelease.find(id=>id!==root.sessionId);
+  assert.ok(childId,'原生子代理线程 ID 必须存在；spawn='+spawnResult+'；loaded='+JSON.stringify(loadedBeforeRelease));
   releaseChild();
-  const childId=JSON.parse(spawnResult).agent_id;
   await wait(async()=>{const {data}=await rpc.request('thread/turns/list',{threadId:childId,limit:1,itemsView:'summary'});return data[0]?.status==='completed';});
   assert.ok((await rpc.request('thread/loaded/list',{limit:100})).data.includes(childId));
   const childTurns=()=>rpc.request('thread/turns/list',{threadId:childId,limit:1,itemsView:'summary'}).then(page=>page.data);
