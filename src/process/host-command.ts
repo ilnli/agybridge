@@ -76,7 +76,7 @@ async function runSelectedCli(host:Host,args:string[],selection:HostLaunch,optio
         }
       }
       return stdout;
-    }catch(error){if(refusal)throw refusal.error;throw hostControlFailure(host,args,error);}
+    }catch(error){if(refusal)throw refusal.error;throw hostControlFailure(host,argv,error,settings.env);}
   }finally{
     if(isolatedHome)try{rmSync(isolatedHome,{recursive:true,force:true});}catch{}
     release();

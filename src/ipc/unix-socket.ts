@@ -1,9 +1,15 @@
 import {createHash} from 'node:crypto';
+import {execFile} from 'node:child_process';
 import {lstatSync,readFileSync,readdirSync,readlinkSync,realpathSync,type Stats} from 'node:fs';
 import path from 'node:path/posix';
-import {parseLsofFields,readMacProcessOutput} from '../hosts/macos-tui.js';
+import {promisify} from 'node:util';
+import {readMacProcessOutput} from '../hosts/macos-tui.js';
+import {parseLsofFields,readDarwinListeners} from '../process/posix/darwin-native.js';
+import {psEnvironment} from '../process/posix/posix-process.js';
 import {processIdentity,type ProcessIdentity} from '../process/process.js';
 import {BridgeError,describeError} from '../shared/errors.js';
+import {delay} from '../shared/time.js';
+import {remainingTime} from '../shared/time-budget.js';
 
 type SocketStat=Pick<Stats,'dev'|'ino'|'uid'|'mode'|'isSocket'|'isDirectory'|'isSymbolicLink'>;
 export interface UnixSocketIo {
@@ -13,6 +19,64 @@ export interface UnixSocketIo {
 const uid=()=>process.geteuid?.()??process.getuid?.()??-1;
 const filesystem=():Pick<UnixSocketIo,'realpath'|'lstat'|'readlink'|'uid'>=>({realpath:realpathSync.native,lstat:lstatSync,readlink:readlinkSync,uid:uid()});
 const stamp=(stat:SocketStat)=>[stat.dev,stat.ino].join(':');
+const execute=promisify(execFile);
+
+/** Resolves a socket path literally by canonicalizing its existing parent directory. */
+export function literalSocketPath(file:string):string{
+  try{return path.join(realpathSync.native(path.dirname(file)),path.basename(file));}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return path.resolve(file);throw error;}
+}
+
+function linuxSocketAddressBound(matches:(name:string)=>boolean):boolean{
+  const [header,...rows]=readFileSync('/proc/net/unix','utf8').trimEnd().split('\n');
+  if(!header?.includes('Inode Path'))throw new BridgeError('socket_address_unverified','Unix 套接字表无法核验。');
+  for(const line of rows){
+    const row=/^\S+:\s+(?:\S+\s+){5}\d+(?:\s+(.*))?$/.exec(line);
+    if(!row)throw new BridgeError('socket_address_unverified','Unix 套接字表返回未知记录。');
+    if(row[1]&&matches(row[1]))return true;
+  }
+  return false;
+}
+
+/** Verifies no kernel Unix socket remains bound to the given path before deadline. */
+export async function requireSocketAddressUnbound(address:string,deadline:number):Promise<void>{
+  const expected=literalSocketPath(address),basename=path.basename(expected);
+  const matches=(name:string)=>{
+    if(name===address)return true;
+    if(!name.startsWith('/')||path.basename(name)!==basename)return false;
+    try{return literalSocketPath(name)===expected;}
+    catch(error){const code=(error as NodeJS.ErrnoException).code;if(code==='EACCES'||code==='EPERM')return false;throw error;}
+  };
+  const occupied=()=>new BridgeError('socket_address_occupied','原公开路径仍有内核套接字绑定，保留入口。');
+  if(process.platform==='linux'){
+    const until=Math.min(deadline,performance.now()+1500);
+    remainingTime(until,1500);
+    do{
+      if(!linuxSocketAddressBound(matches))return;
+      const remaining=until-performance.now();
+      if(remaining<=0)break;
+      await delay(Math.min(50,remaining));
+    }while(performance.now()<until);
+    throw occupied();
+  }
+  if(process.platform==='darwin'){
+    try{
+      const {stdout,stderr}=await execute('/usr/sbin/lsof',['-nP','-U','-F0pfn'],{
+        env:psEnvironment('darwin'),timeout:remainingTime(deadline,5000),maxBuffer:8*1024*1024
+      });
+      if(stderr.trim()||stdout.trim()&&!stdout.includes('\0'))throw new Error('套接字清单不完整');
+      for(const field of stdout.split('\0')){
+        const line=field.replace(/^\n+/,'');
+        if(line.startsWith('n')&&matches(line.slice(1)))throw occupied();
+      }
+      return;
+    }catch(error){
+      if(error instanceof BridgeError)throw error;
+      throw new BridgeError('socket_address_unverified','无法确认 macOS 的公开路径已经解除所有绑定。');
+    }
+  }
+  throw new BridgeError('socket_address_unverified','当前系统无法核验 Unix 套接字绑定。');
+}
 
                                                                     
 export function codexSocketTarget(filename:string,io:Pick<UnixSocketIo,'realpath'|'uid'>=filesystem()):string{
@@ -29,22 +93,91 @@ export function codexSocketAlias(filename:string,io:Pick<UnixSocketIo,'realpath'
 
                                                            
 export function linuxSocketListener(table:string,fds:string[],filename:string,canonical:(file:string)=>string=realpathSync.native):boolean{
-  const held=new Set(fds.flatMap(value=>/^socket:\[(\d+)\]$/.exec(value)?.slice(1)??[]));
-  return table.split('\n').some(line=>{
+  return linuxSocketListenerInode(table,fds,filename,canonical)!==undefined;
+}
+function linuxSocketListenerInode(table:string,fds:string[],filename:string,canonical:(file:string)=>string=realpathSync.native):string|undefined{
+  const listeners=linuxSocketListenerInodes(table,filename,canonical);
+  return listeners.length===1&&fds.includes('socket:['+listeners[0]+']')?listeners[0]:undefined;
+}
+
+function linuxSocketListenerInodes(table:string,filename:string,canonical:(file:string)=>string):string[]{
+  return table.split('\n').flatMap(line=>{
     const row=/^\s*\S+\s+\S+\s+\S+\s+([a-f0-9]+)\s+([a-f0-9]+)\s+\S+\s+(\d+)\s+(.+?)\s*$/i.exec(line);
-    if(!row||!(parseInt(row[1]!,16)&0x10000)||parseInt(row[2]!,16)!==1||!held.has(row[3]!))return false;
-    try{return canonical(row[4]!)===filename;}catch{return false;}
+    if(!row||!(parseInt(row[1]!,16)&0x10000)||parseInt(row[2]!,16)!==1)return[];
+    try{return canonical(row[4]!)===filename?[row[3]!]:[];}catch{return[];}
   });
 }
-export async function unixSocketListener(filename:string,pid:number):Promise<boolean>{
+
+/** Checks if a historical Unix socket inode in the table matches one of the process descriptors. */
+export function linuxHistoricalSocketListener(table:string,fds:string[],filename:string,canonical:(file:string)=>string=literalSocketPath):boolean{
+  const held=new Set(fds);
+  return linuxSocketListenerInodes(table,filename,canonical).some(inode=>held.has('socket:['+inode+']'));
+}
+
+function linuxSocketDescriptors(pid:number):string[]{
+  const directory='/proc/'+pid+'/fd';
+  return readdirSync(directory).flatMap(name=>{try{return[readlinkSync(path.join(directory,name))];}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return[];throw error;}});
+}
+
+function linuxLoopbackRows(endpoint:string,pid:number):string[][]{
+  const port=Number(/^ws:\/\/127\.0\.0\.1:(\d+)$/.exec(endpoint)?.[1]);
+  if(process.platform!=='linux'||!Number.isInteger(port)||port<1||port>65535||
+    readlinkSync('/proc/'+pid+'/ns/net')!==readlinkSync('/proc/self/ns/net'))return[];
+  const hex=port.toString(16).toUpperCase().padStart(4,'0');
+  const local='0100007F:'+hex,wildcard='00000000:'+hex;
+  return readFileSync('/proc/'+pid+'/net/tcp','utf8').split('\n').map(line=>line.trim().split(/\s+/))
+    .filter(fields=>fields[1]===local||fields[1]===wildcard);
+}
+
+/** Returns the inode of a unique loopback TCP listener held by pid, if any. */
+export function linuxLoopbackListenerInode(endpoint:string,pid:number):string|undefined{
+  const listeners=linuxLoopbackRows(endpoint,pid).filter(fields=>fields[3]==='0A');
+  const [listener]=listeners;
+  if(listeners.length===1&&listener?.[1]?.startsWith('0100007F:')&&linuxSocketDescriptors(pid).includes('socket:['+listener[9]+']'))return listener[9];
+}
+export function linuxOwnsLoopbackListener(endpoint:string,pid:number):boolean{
+  return linuxLoopbackListenerInode(endpoint,pid)!==undefined;
+}
+
+/** Checks if pid holds the single active loopback TCP connection from clientPort. */
+export function linuxOwnsOnlyLoopbackConnection(endpoint:string,pid:number,clientPort:number):boolean{
+  if(!Number.isInteger(clientPort)||clientPort<1||clientPort>65535)return false;
+  const peer='0100007F:'+clientPort.toString(16).toUpperCase().padStart(4,'0');
+  const active=linuxLoopbackRows(endpoint,pid).filter(fields=>!['0A','06','07'].includes(fields[3]!)),[connection]=active;
+  return active.length===1&&connection?.[3]==='01'&&connection[1]!.startsWith('0100007F:')&&connection[2]===peer&&
+    linuxSocketDescriptors(pid).includes('socket:['+connection[9]+']');
+}
+
+function linuxUnixSocketSnapshot(pid:number):{table:string;fds:string[]}|undefined{
+  if(process.platform==='linux'&&readlinkSync('/proc/'+pid+'/ns/net')===readlinkSync('/proc/self/ns/net'))
+    return{table:readFileSync('/proc/'+pid+'/net/unix','utf8'),fds:linuxSocketDescriptors(pid)};
+}
+export function linuxUnixListenerInode(filename:string,pid:number,canonical:(file:string)=>string=realpathSync.native):string|undefined{
+  const snapshot=linuxUnixSocketSnapshot(pid);
+  if(snapshot)return linuxSocketListenerInode(snapshot.table,snapshot.fds,filename,canonical);
+}
+export async function macSocketListener(filename:string,pid:number,read=readMacProcessOutput,inspect=readDarwinListeners,canonical:(file:string)=>string=realpathSync.native):Promise<boolean>{
+  const files=parseLsofFields(await read('/usr/sbin/lsof',['-nP','-a','-p',String(pid),'-U','-F0pft']));
+  const descriptors=files.flatMap(file=>file.pid===pid&&file.type==='unix'&&/^\d+$/.test(file.fd)?[Number(file.fd)]:[]);
+  const listeners=await inspect(pid,[...new Set(descriptors)]);
+  return listeners.some(file=>{try{return canonical(file)===filename;}catch{return false;}});
+}
+export async function unixSocketListener(filename:string,pid:number,canonical:(file:string)=>string=realpathSync.native):Promise<boolean>{
   if(process.platform==='linux'){
-    const directory='/proc/'+pid+'/fd',fds=readdirSync(directory).flatMap(name=>{try{return[readlinkSync(path.join(directory,name))];}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return[];throw error;}});
-    return linuxSocketListener(readFileSync('/proc/net/unix','utf8'),fds,filename);
+    return linuxUnixListenerInode(filename,pid,canonical)!==undefined;
   }
-  if(process.platform==='darwin'){
-    const files=parseLsofFields(await readMacProcessOutput('/usr/sbin/lsof',['-nP','-a','-p',String(pid),'-U','-F','pftn']));
-    return files.some(file=>file.pid===pid&&file.type==='unix'&&(file.name===filename||file.name===filename+' type=STREAM'||file.name?.startsWith(filename+'->')));
+  if(process.platform==='darwin')return macSocketListener(filename,pid,undefined,undefined,canonical);
+  return false;
+}
+
+/** Verifies whether pid held a historical listener socket matching address. */
+export async function unixHistoricalSocketListener(address:string,pid:number):Promise<boolean>{
+  const filename=literalSocketPath(address);
+  if(process.platform==='linux'){
+    const snapshot=linuxUnixSocketSnapshot(pid);
+    return !!snapshot&&linuxHistoricalSocketListener(snapshot.table,snapshot.fds,filename);
   }
+  if(process.platform==='darwin')return macSocketListener(filename,pid,undefined,undefined,literalSocketPath);
   return false;
 }
 
@@ -86,6 +219,12 @@ export function currentCodexSocketAlias(proof:UnixSocketProof,io=filesystem()):b
   }catch{return false;}
 }
                                                  
+export function currentUnixSocketProof(proof:UnixSocketProof,io=filesystem()):boolean{
+  if(proof.kind==='codex-alias')return currentCodexSocketAlias(proof,io);
+  try{const entry=io.lstat(proof.requested);return entry.isSocket()&&io.realpath(proof.requested)===proof.resolved&&stamp(entry)===proof.entryStamp;}
+  catch{return false;}
+}
+
 export async function proveUnixCodexSocket(filename:string,native:ProcessIdentity,io:UnixSocketIo={...filesystem(),identity:processIdentity,listener:unixSocketListener}):Promise<UnixSocketProof>{
   const details:Record<string,unknown>={requested:filename,expectedPid:native.pid,expectedGeneration:native.startedAt};
   try{

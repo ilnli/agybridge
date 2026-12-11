@@ -12,11 +12,15 @@ test('版本按数字比较，Codex 最低为 0.164，AGY 保留能力预检',()
   assert.equal(versionCompatibility('codex','codex-cli 0.200.0').status,'untested');
   assert.equal(versionCompatibility('codex','codex-cli 0.172.0').status,'tested');
   assert.equal(versionCompatibility('codex','codex-cli 0.174.0').status,'tested');
+  assert.equal(versionCompatibility('codex','codex-cli 0.177.0').status,'tested');
   assert.equal(versionCompatibility('codex','codex-cli 0.173.0').status,'untested');
+  assert.equal(versionCompatibility('codex','codex-cli 0.175.0').status,'untested');
   assert.equal(versionCompatibility('agy','1.5.17').status,'tested');
   assert.equal(versionCompatibility('agy','1.5.14').status,'tested');
   assert.equal(versionCompatibility('agy','1.5.25').status,'tested');
+  assert.equal(versionCompatibility('agy','1.5.28').status,'tested');
   assert.equal(versionCompatibility('agy','1.5.22').status,'untested');
+  assert.equal(versionCompatibility('agy','1.5.26').status,'untested');
   assert.equal(versionCompatibility('agy','1.0.0').status,'older-than-tested');
   assert.equal(versionCompatibility('agy','unknown').status,'unrecognized');
   assert.match(versionCompatibility('agy','1.0.0').notice,/不会仅因版本号拒绝/);

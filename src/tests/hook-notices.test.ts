@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { formatGlobalStatus, formatStatus } from '../integration/mcp/presentation.js';
-import { codexResumeCommand, hookRefreshMessage, hookRefreshUnavailableMessage, hookRefreshUnavailableReason, configHomeKey, isStaleUserWindows, mcpCleanupMessage, staleUserWindowsMessage, userWindowReloadText } from '../hosts/codex/codex-hook-text.js';
+import { codexResumeCommand, hookRefreshIssueMessage, hookRefreshMessage, hookRefreshUnavailableMessage, hookRefreshUnavailableReason, configHomeKey, isStaleUserWindows, mcpCleanupMessage, staleUserWindowsMessage, userWindowReloadText } from '../hosts/codex/codex-hook-text.js';
 import { hookPairIssues } from '../broker/pairing/pair-anomalies.js';
 import { recordMcpCleanup } from '../broker/health/mcp-cleanup.js';
 import { fixture } from './support/broker-fixture.js';
@@ -28,6 +28,20 @@ test('配对状态显示本配对后台的刷新进度；没完成时给出确�
   assert.doesNotMatch(formatStatus(base),/hooks|自动重启/);
 });
 
+test('自动刷新用完重试次数时，状态显示保留原进程和手动命令',()=>{
+  const issue={...refresh('held'),state:'held' as const,error_code:'hooks_refresh_retry_limit'};
+  const peer={id:'bg',name:'后台搭档',host:'codex',state:'ready'};
+  const base={paired:true,self:{id:'me',name:'AGY',host:'agy',state:'ready'},partner:peer,pending:0,questions:[]};
+  const room=formatStatus({...base,integrationIssues:[issue]});
+  const global=formatGlobalStatus({pairs:[],peers:[peer],messages:[],questions:[],capabilities:{integrationIssues:[issue]}});
+  for(const projection of [room,global,hookRefreshIssueMessage(issue,true)]){
+    assert.match(projection,/自动刷新几次都没成功，已停止自动重试；它仍在运行原来的版本。.*在 Codex 之外的终端运行 agybridge restart codex --member bg/);
+    assert.doesNotMatch(projection,/暂停给它投递|自动恢复/);
+  }
+  assert.match(hookRefreshIssueMessage(issue),/automatic retries stopped.*original Codex process keeps running.*agybridge restart codex --member bg/i);
+  assert.doesNotMatch(hookRefreshIssueMessage({...issue,retry_command:undefined},true),/在 Codex 之外的终端|agybridge restart/);
+});
+
 test('全局状态说明自动回收已放弃的旧成员：还在运行的写进程号和重新核验命令，只有记录的不说进程已结束',()=>{
   const base={pairs:[],messages:[],questions:[],peers:[{id:'old',name:'旧搭档',host:'codex'}]};
   const alive=formatGlobalStatus({...base,capabilities:{retirements:[{peerId:'old',attempts:3,exhausted:true,state:'alive',processes:[{pid:4242},{pid:4243}],action:'agybridge retire --member old'}]}});
@@ -47,9 +61,9 @@ test('意外中断留下没写完的会话记录时，配对状态说明已跳�
 
 test('原来的设置恢复不了时给出换搭档的退路，写明会作废还没发出的消息',()=>{
   const human=hookRefreshMessage('held','agybridge unpair --member bg',true);
-  assert.match(human,/暂时还不能按原来的设置恢复，已暂停给它投递，消息保留着；agybridge 不会换别的设置硬接，会继续自动重试，原因修好（比如把配置改回来）后会自动恢复。不想等的话，运行 agybridge unpair --member bg 解除这个配对、不再等它：原会话和历史都保留；还没发出的消息会作废（记录保留），发送结果不明的标成待核对；旧后台空闲时会被结束，确认不了的进程会保留。之后可以再选新的搭档。/);
+  assert.match(human,/这个后台 Codex 暂时还不能按原来的设置恢复，已暂停给它投递，消息保留着；agybridge 不会换别的设置硬接，核实原启动结果或原因修好后会自动恢复。不想等的话，运行 agybridge unpair --member bg 解除这个配对、不再等它：原会话和历史都保留；还没发出的消息会作废（记录保留），发送结果不明的标成待核对；可安全回收的自有后台可能被结束，无法核实的进程会保留。之后可以再选新的搭档。/);
   assert.doesNotMatch(human,/等它空闲后/);
-  const ai=hookRefreshMessage('held','agybridge unpair --member bg');assert.match(ai,/never relaxed; keeps retrying, auto-resumes once cause fixed.*agybridge unpair --member bg.*don't run it yourself/);assert.doesNotMatch(ai,/\p{Script=Han}/u);
+  const ai=hookRefreshMessage('held','agybridge unpair --member bg');assert.match(ai,/auto-resumes once launch outcome is verified or cause fixed.*agybridge unpair --member bg.*Don't run it yourself/);assert.doesNotMatch(ai,/\p{Script=Han}/u);
   assert.match(hookRefreshMessage('held','agybridge restart codex --member x',true),/核实结果或原因修好后会自动恢复。等它空闲后在 Codex 之外的终端运行 agybridge restart codex --member x/);
 });
 
@@ -92,7 +106,7 @@ test('被进程挡住时写出进程号和程序名，一直不退出才需要�
   assert.doesNotMatch(hookRefreshMessage('blocked','',false,undefined,'x'),/tell user|run /);
 
   assert.doesNotMatch(hookRefreshMessage('blocked','',true,{pid:5}),/运行/);
-  assert.match(hookRefreshMessage('held','',true),/运行 agybridge status 查看要执行的命令/);assert.match(hookRefreshMessage('held',''),/check agybridge status for the command/);
+  assert.match(hookRefreshMessage('held','',true),/运行 agybridge status 查看详情/);assert.match(hookRefreshMessage('held',''),/check agybridge status for details/);
   assert.match(hookRefreshMessage('service_outdated','',true),/运行一次 agybridge update/);assert.match(hookRefreshMessage('bootstrap_required','',true),/运行一次 agybridge bootstrap/);
   const waiting=formatStatus({...base,integrationIssues:[{scope:'runtime',code:'hooks_refresh_pending',peerId:'bg',state:'waiting_idle',message:'ai'}]});
   assert.doesNotMatch(waiting,/--member/);
@@ -119,7 +133,7 @@ test('配对通知档位：等待和重启中只进状态，被挡住或要 boot
 test('恢复命令：默认配置目录不加前缀；其他目录按平台带上 CODEX_HOME 并转义引号',()=>{
   assert.equal(codexResumeCommand('s1'),'codex resume s1');
   assert.equal(codexResumeCommand('s1',path.join(homedir(),'.codex')),'codex resume s1');
-  assert.equal(codexResumeCommand('s1',"C:\\Users\\o'k\\cx",'win32'),"$env:CODEX_HOME='C:\\Users\\o''k\\cx'; codex resume s1");
+  assert.equal(codexResumeCommand('s1',"C:\\Users\\example1'k\\cx",'win32'),"$env:CODEX_HOME='C:\\Users\\example1''k\\cx'; codex resume s1");
   assert.equal(codexResumeCommand('s1',"/srv/o'k",'linux'),"CODEX_HOME='/srv/o'\\''k' codex resume s1");
 });
 

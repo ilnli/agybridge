@@ -39,8 +39,13 @@ export function ownedSocketFile(home:string,endpoint:string):string|undefined{
   return filename;
 }
 
-export async function removeOwnedSocket(home:string,endpoint:string):Promise<void>{
-  const filename=ownedSocketFile(home,endpoint);if(!filename)return;
+export async function removeOwnedSocket(home:string,endpoint:string):Promise<string|undefined>{
+  const filename=ownedSocketFile(home,endpoint);
+  const retained=()=>{
+    const displayPath=endpoint.slice(7).replace(/[\u0000-\u001f\u007f-\u009f]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+    return'保留了一个没能核实归属的旧本机通信文件：'+displayPath+'（不确定是否由这次停止的进程留下，所以没有删除）。进程本身已按核验结果单独处理，无需处理这个文件。';
+  };
+  if(!filename)return endpoint.startsWith('unix://')?retained():undefined;
   if(process.platform!=='win32')try{
     const entry=lstatSync(filename);
     if(entry.isSymbolicLink()){

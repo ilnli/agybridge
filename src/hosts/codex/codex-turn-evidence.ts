@@ -1,7 +1,8 @@
-import { statSync, type BigIntStats } from 'node:fs';
+import {type BigIntStats} from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import {setImmediate as yieldToIo} from 'node:timers/promises';
 import { codexChildResult, codexQueuedAgentMetadata } from './codex-subagent-read.js';
+import {currentRollout,matchesRolloutSeam,parseCodexRolloutRecord,readRolloutSeam,rolloutHeader,rolloutReads,rolloutRecordPrefix,RolloutFrames,sameRollout,sameRolloutVersion,scanRollout,settleRollout,type RolloutFrame,type RolloutSeam} from './codex-rollout.js';
 
 interface Final {itemId:string;text:string;at:number}
 interface Injection {messageId:string;itemId:string;historySequence:number}
@@ -17,6 +18,7 @@ export interface CodexTurnEvidence {
   status:'supported'|'unsupported'|'unavailable';caughtUp:boolean;turns:CodexCompletedTurn[];
   latestTurnId?:string;openTurnId?:string;bytesRead:number;
   latestTurnEnd?:{turnId:string;state:'completed'|'failed';completedAt:number};
+  completedTargets?:readonly string[];
 }
 
 interface ActiveTurn extends Omit<CodexCompletedTurn,'completedAt'> {
@@ -26,17 +28,16 @@ interface ActiveTurn extends Omit<CodexCompletedTurn,'completedAt'> {
 }
 
 interface Cursor {
-  stat:BigIntStats;offset:number;tail:Buffer;skipping:boolean;
+  stat:BigIntStats;frames:RolloutFrames;seam?:RolloutSeam;
   idleBoundary:boolean;queuedAgentMetadata:boolean;lastCompletedAt?:number;latestTurnId?:string;
   active?:ActiveTurn;turns:CodexCompletedTurn[];
   latestTurnEnd?:CodexTurnEvidence['latestTurnEnd'];
+  targets?:{requested:ReadonlySet<string>;completed:Set<string>;fallback?:'tail'|'queued'};
   offeredCall?:{id:string;sequence:number};offeredInjection?:Injection;
 }
 
-const HEADER_BYTES=64*1024,SCAN_BYTES=8*1024*1024,MAX_LINE=4*1024*1024,CHUNK=128*1024,SCAN_MS=60;
+const SCAN_BYTES=8*1024*1024,SCAN_MS=60;
 const cursors=new Map<string,Cursor>(),pending=new Map<string,{stat:BigIntStats;work:Promise<CodexTurnEvidence>}>();
-const sameFile=(a:BigIntStats,b:BigIntStats)=>a.dev===b.dev&&a.ino===b.ino;
-const sameVersion=(a:BigIntStats,b:BigIntStats)=>sameFile(a,b)&&a.size===b.size&&a.mtimeNs===b.mtimeNs;
 const startEvents=new Set(['task_started','turn_started']);
 const completeEvents=new Set(['task_complete','turn_complete']);
 const workItems=new Set(['CommandExecution','FileChange','WebSearch','ImageGeneration','ImageView','CollabAgentToolCall']);
@@ -48,21 +49,22 @@ const sequence=(value:unknown):value is number=>typeof value==='number'&&Number.
 const sendTool=(name:string)=>name==='send_message'||name==='mcp__agy__send_message';
 const sampleModel=(p:any)=>p.type==='reasoning'||p.role==='assistant'&&p.type==='message'||workCalls.has(p.type);
 
-function resetEvidence(cursor:Cursor):void{
+function resetEvidence(cursor:Cursor,invalidatedTurns?:readonly string[]):void{
   cursor.idleBoundary=false;
   cursor.queuedAgentMetadata=false;
   cursor.active=cursor.offeredCall=cursor.offeredInjection=undefined;
   cursor.latestTurnId=cursor.lastCompletedAt=undefined;
   cursor.latestTurnEnd=undefined;
   cursor.turns=[];
+  if(invalidatedTurns)for(const turnId of invalidatedTurns)cursor.targets?.completed.delete(turnId);
+  else cursor.targets?.completed.clear();
 }
 
 function start(cursor:Cursor,p:any,at:number):void{
   if(!id(p.turn_id))return resetEvidence(cursor);
   const earlier=cursor.active;
-  if(earlier||cursor.turns.some(turn=>turn.turnId===p.turn_id)){
-
-    resetEvidence(cursor);cursor.latestTurnId=p.turn_id;return;
+  if(earlier||cursor.targets?.completed.has(p.turn_id)||cursor.turns.some(turn=>turn.turnId===p.turn_id)){
+    resetEvidence(cursor,[p.turn_id,...(earlier?[earlier.turnId]:[])]);cursor.latestTurnId=p.turn_id;return;
   }
   const attribution=p.turn_attribution?.turn_id===p.turn_id?p.turn_attribution:undefined;
   cursor.latestTurnId=p.turn_id;
@@ -78,9 +80,13 @@ function start(cursor:Cursor,p:any,at:number):void{
 function complete(cursor:Cursor,p:any,at:number):void{
   const turn=cursor.active;
   if(!id(p.turn_id))return resetEvidence(cursor);
-  if(turn&&turn.turnId!==p.turn_id)return resetEvidence(cursor);
+  if(turn&&turn.turnId!==p.turn_id)return resetEvidence(cursor,[turn.turnId,p.turn_id]);
   cursor.latestTurnId=p.turn_id;
   const failed=p.error!=null||p.status!=null&&p.status!=='completed';
+  if(cursor.targets?.requested.has(p.turn_id)){
+    if(!failed&&(!turn||at>=turn.startedAt))cursor.targets.completed.add(p.turn_id);
+    else cursor.targets.completed.delete(p.turn_id);
+  }
   cursor.latestTurnEnd=!turn||at>=turn.startedAt?{turnId:p.turn_id,state:failed?'failed':'completed',completedAt:at}:undefined;
   cursor.active=undefined;
   cursor.idleBoundary=true;
@@ -113,7 +119,6 @@ function textBlocks(content:unknown,kind:string):string|undefined{
 function itemCompleted(turn:ActiveTurn|undefined,p:any,at:number,sessionId:string):void{
   if(!turn||p.thread_id!==sessionId||at<turn.startedAt)return;
   const item=p.item;
-
   if(item?.type==='SubAgentActivity'&&item.kind==='completed'&&id(item.agent_thread_id))return activity(turn,at);
   if(p.turn_id!==turn.turnId)return;
   if(item?.type==='UserMessage')return recordInput(turn,item);
@@ -133,7 +138,6 @@ function evidenceOfInjection(cursor:Cursor,p:any,m:any,at:number):void{
     (p.name==='receive_messages'&&p.namespace==='agy'||p.name==='mcp__agy__receive_messages')){
     cursor.offeredCall={id:callId,sequence:m.history_sequence};
   }else if(p.type==='function_call_output'&&id(p.id)&&offered?.id===callId&&offered.sequence<m.history_sequence){
-
     cursor.offeredInjection={messageId:callId.slice('nxbridge-'.length),itemId:p.id,historySequence:m.history_sequence};
     cursor.offeredCall=undefined;
   }
@@ -161,7 +165,7 @@ function childContext(p:any):string[]|undefined{
       if(!Array.isArray(children)||!children.length||!children.every(child=>id(child?.agent)&&id(child?.turn)))continue;
       const ids=children.map(child=>child.turn as string);
       if(new Set(ids).size===ids.length)return ids;
-    }catch{                         }
+    }catch{}
   }
 }
 
@@ -172,7 +176,7 @@ function response(cursor:Cursor,p:any,m:any,at:number,queued:boolean):void{
   const scoped=p.internal_chat_message_metadata_passthrough?.turn_id??m?.retained_source?.id?.turn_id;
   if(at<turn.startedAt||scoped!==undefined&&scoped!==turn.turnId)return;
   try{if(codexChildResult(p,queued))activity(turn,at);}
-  catch{                      }
+  catch{}
   const sampled=m?.sampled_through_sequence;
   if(sampleModel(p)){
     if(!turn.sawModel){
@@ -196,12 +200,13 @@ function response(cursor:Cursor,p:any,m:any,at:number,queued:boolean):void{
   }else if((p.type==='function_call_output'||p.type==='custom_tool_call_output')&&turn.calls.get(p.call_id)===true)activity(turn,at);
 }
 
-function accept(cursor:Cursor,line:Buffer,sessionId:string):void{
-  if(!line.length)return;
-  let row:any;try{row=JSON.parse(line.toString('utf8'));}catch{return resetEvidence(cursor);}
-  const p=row?.payload,queued=cursor.queuedAgentMetadata;
-  cursor.queuedAgentMetadata=!!row&&codexQueuedAgentMetadata(row);
-  if(row?.type==='compacted'){
+function accept(cursor:Cursor,frame:Extract<RolloutFrame,{kind:'line'}>,sessionId:string):void{
+  const row=parseCodexRolloutRecord(frame.bytes);
+  if(row===undefined)return;
+  if(row===null)return resetEvidence(cursor);
+  const p=row.payload,queued=cursor.queuedAgentMetadata;
+  cursor.queuedAgentMetadata=codexQueuedAgentMetadata(row);
+  if(row.type==='compacted'){
     cursor.offeredCall=cursor.offeredInjection=undefined;
     if(cursor.active){cursor.active.injection=undefined;cursor.active.sampledInjection=undefined;}
     return;
@@ -209,7 +214,11 @@ function accept(cursor:Cursor,line:Buffer,sessionId:string):void{
   if(!p||typeof p.type!=='string')return;
   const at=typeof row.timestamp==='string'?Date.parse(row.timestamp):NaN;
   if(row.type==='event_msg'){
-    if(p.type==='thread_rolled_back'||p.type==='turn_aborted')return resetEvidence(cursor);
+    if(cursor.targets&&p.thread_id!==undefined&&p.thread_id!==sessionId)return;
+    if(p.type==='turn_aborted'&&id(p.turn_id)&&Number.isFinite(at))return resetEvidence(cursor,[p.turn_id]);
+    if(p.type==='thread_rolled_back')return resetEvidence(cursor,
+      Number.isFinite(at)&&Number.isSafeInteger(p.num_turns)&&p.num_turns>=0?[]:undefined);
+    if(p.type==='turn_aborted')return resetEvidence(cursor);
     if(startEvents.has(p.type))return Number.isFinite(at)?start(cursor,p,at):resetEvidence(cursor);
     if(completeEvents.has(p.type))return Number.isFinite(at)?complete(cursor,p,at):resetEvidence(cursor);
     if(p.type==='user_message'&&cursor.active){recordInput(cursor.active,p);return;}
@@ -223,75 +232,83 @@ function accept(cursor:Cursor,line:Buffer,sessionId:string):void{
   }
 }
 
+function oversized(cursor:Cursor,frame:Extract<RolloutFrame,{kind:'oversize'}>):void{
+  if(frame.nul)return resetEvidence(cursor);
+  const {type,payload}=rolloutRecordPrefix(frame.head);
+  if(type==='response_item'&&(payload.type==='function_call_output'||payload.type==='custom_tool_call_output')
+    &&(cursor.active||!cursor.offeredCall||payload.call_id!==undefined&&payload.call_id!==cursor.offeredCall.id)){
+    cursor.queuedAgentMetadata=false;
+  }else resetEvidence(cursor);
+}
+
 const empty=(status:CodexTurnEvidence['status']):CodexTurnEvidence=>({status,caughtUp:false,turns:[],bytesRead:0});
 
-
+/** Reads incremental native turn evidence from a Codex rollout file. */
 export async function readCodexTurnEvidence(file:unknown,sessionId:string,maxBytes=SCAN_BYTES):Promise<CodexTurnEvidence>{
+  return readEvidence(file,sessionId,maxBytes);
+}
+
+async function readEvidence(file:unknown,sessionId:string,maxBytes:number,targets?:readonly string[]):Promise<CodexTurnEvidence>{
   if(!id(file)||!id(sessionId))return empty('unavailable');
   const fd=await open(file,'r').catch(()=>undefined);if(!fd)return empty('unavailable');
   const stat=await fd.stat({bigint:true}).catch(()=>undefined);
   if(!stat){await fd.close();return empty('unavailable');}
-  const key=JSON.stringify([file,sessionId]),running=pending.get(key);
+  const key=JSON.stringify(targets?[file,sessionId,'turns',targets]:[file,sessionId]),running=pending.get(key);
   if(running){
     await fd.close();
-    if(sameVersion(running.stat,stat))return running.work;
+    if(sameRolloutVersion(running.stat,stat))return running.work;
     await running.work;
-    return readCodexTurnEvidence(file,sessionId,maxBytes);
+    return readEvidence(file,sessionId,maxBytes,targets);
   }
-  const work=read(file,sessionId,key,fd,stat,maxBytes).finally(()=>pending.delete(key));pending.set(key,{stat,work});return work;
+  const work=read(file,sessionId,key,fd,stat,maxBytes,targets).finally(()=>pending.delete(key));pending.set(key,{stat,work});return work;
 }
 
-
-export async function catchUpCodexTurnEvidence(file:unknown,sessionId:string,current?:()=>boolean):Promise<CodexTurnEvidence>{
-  let result=await readCodexTurnEvidence(file,sessionId),bytes=result.bytesRead;
+/** Advances turn-evidence scanning up to the current rollout EOF across slices. */
+export async function catchUpCodexTurnEvidence(file:unknown,sessionId:string,current?:()=>boolean,targets?:readonly string[]):Promise<CodexTurnEvidence>{
+  const requested=targets?.length?[...new Set(targets)].sort():undefined;
+  const readSlice=(maxBytes:number)=>readEvidence(file,sessionId,maxBytes,requested);
+  let result=await readSlice(SCAN_BYTES),bytes=result.bytesRead;
   while(result.status==='supported'&&!result.caughtUp&&result.bytesRead&&bytes<SCAN_BYTES&&current?.()!==false){
     await yieldToIo();if(current?.()===false)break;
-    result=await readCodexTurnEvidence(file,sessionId,SCAN_BYTES-bytes);bytes+=result.bytesRead;
+    result=await readSlice(SCAN_BYTES-bytes);bytes+=result.bytesRead;
   }
   return{...result,bytesRead:bytes};
 }
 
-async function read(file:string,sessionId:string,key:string,fd:FileHandle,stat:BigIntStats,maxBytes:number):Promise<CodexTurnEvidence>{
+async function read(file:string,sessionId:string,key:string,fd:FileHandle,stat:BigIntStats,maxBytes:number,targets?:readonly string[]):Promise<CodexTurnEvidence>{
   try{
-    const size=Number(stat.size);let cursor=cursors.get(key);
-    if(!Number.isSafeInteger(size))return empty('unavailable');
-    if(!cursor||!sameFile(cursor.stat,stat)||cursor.stat.size>stat.size||cursor.stat.size===stat.size&&!sameVersion(cursor.stat,stat)){
-      const head=Buffer.alloc(Math.min(size,HEADER_BYTES)),{bytesRead}=await fd.read(head,0,head.length,0),end=head.subarray(0,bytesRead).indexOf(10);
-      if(end<0)return empty(bytesRead===HEADER_BYTES?'unsupported':'unavailable');
-      let meta:any;try{meta=JSON.parse(head.subarray(0,end).toString('utf8'));}catch{return empty('unsupported');}
-      if(meta?.type!=='session_meta'||meta.payload?.id!==sessionId)return empty('unsupported');
-      const offset=Math.max(end+1,size-SCAN_BYTES);
-      cursor={stat,offset,tail:Buffer.alloc(0),skipping:offset>end+1,idleBoundary:offset===end+1,queuedAgentMetadata:false,turns:[]};
+    const size=Number(stat.size),readFn=rolloutReads(fd);let cursor=cursors.get(key);
+    if(!stat.isFile()||!Number.isSafeInteger(size))return empty('unavailable');
+    if(cursor&&!sameRolloutVersion(cursor.stat,stat)&&(!sameRollout(cursor.stat,stat)||stat.size<=cursor.stat.size||!cursor.seam||!await matchesRolloutSeam(readFn,cursor.seam))){
+      cursors.delete(key);cursor=undefined;
+    }
+    const fromHeader=cursor?.targets?.fallback==='queued';
+    if(!cursor||fromHeader){
+      const header=await rolloutHeader(readFn,size,sessionId);if(!header)return empty('unsupported');
+      const offset=fromHeader?header.end:Math.max(header.end,size-SCAN_BYTES),skip=offset>header.end&&(await readFn(offset-1,1))[0]!==10;
+      cursor={stat,frames:new RolloutFrames(offset,undefined,skip),idleBoundary:offset===header.end,queuedAgentMetadata:false,turns:[],
+        ...(targets?{targets:{requested:new Set(targets),completed:new Set<string>(),...(offset>header.end?{fallback:'tail' as const}:{})}}:{})};
     }
     cursors.delete(key);cursors.set(key,cursor);
     if(cursors.size>16)cursors.delete(cursors.keys().next().value!);
-    const from=cursor.offset,limit=Math.min(size,from+maxBytes),started=performance.now();
-    while(cursor.offset<limit){
-      const buffer=Buffer.allocUnsafe(Math.min(CHUNK,limit-cursor.offset)),{bytesRead}=await fd.read(buffer,0,buffer.length,cursor.offset);
-      if(!bytesRead)break;
-      cursor.offset+=bytesRead;
-      let tail=Buffer.concat([cursor.tail,buffer.subarray(0,bytesRead)]),end:number;
-      if(cursor.skipping){
-        end=tail.indexOf(10);if(end<0)continue;
-        cursor.skipping=false;tail=tail.subarray(end+1);
-      }
-      while((end=tail.indexOf(10))>=0){
-        if(end<=MAX_LINE)accept(cursor,tail.subarray(0,end),sessionId);else resetEvidence(cursor);
-        tail=tail.subarray(end+1);
-      }
-      cursor.skipping=tail.length>MAX_LINE;
-      if(cursor.skipping)resetEvidence(cursor);
-      cursor.tail=cursor.skipping?Buffer.alloc(0):Buffer.from(tail);
-      if(performance.now()-started>=SCAN_MS)break;
+    const active=cursor,{frames}=active,limit=Math.min(size,frames.offset+maxBytes);
+    let bytesRead=0,snapshotSeam:RolloutSeam|undefined;
+    if(frames.offset<limit){
+      snapshotSeam=await readRolloutSeam(readFn,limit);
+      bytesRead=await scanRollout(readFn,frames,limit,frame=>{
+        if(frame.kind==='line')accept(active,frame,sessionId);
+        else if(frame.kind==='oversize')oversized(active,frame);
+      },performance.now()+SCAN_MS);
+      cursor.seam=frames.offset===snapshotSeam.end?snapshotSeam:await readRolloutSeam(readFn,frames.offset);
     }
-    await fd.close();
-    const current=statSync(file,{bigint:true});
-    if(!sameFile(stat,current)||current.size<stat.size||current.size===stat.size&&!sameVersion(stat,current)){
-      cursors.delete(key);return empty('unavailable');
-    }
+    cursor.seam??=await readRolloutSeam(readFn,frames.offset);
+    const current=snapshotSeam?await settleRollout(file,stat,readFn,snapshotSeam):currentRollout(file,stat,true);
     cursor.stat=stat;
-    const caughtUp=cursor.offset===size&&!cursor.tail.length&&!cursor.skipping&&current.size===stat.size;
-    return{status:'supported',caughtUp,latestTurnId:cursor.latestTurnId,latestTurnEnd:cursor.latestTurnEnd,openTurnId:cursor.active?.turnId,turns:[...cursor.turns],bytesRead:cursor.offset-from};
+    const caughtUp=frames.offset===size&&!frames.partial&&current.size===stat.size;
+    if(caughtUp&&cursor.targets?.fallback==='tail'&&cursor.targets.completed.size<cursor.targets.requested.size)
+      cursor.targets.fallback='queued';
+    return{status:'supported',caughtUp,latestTurnId:cursor.latestTurnId,latestTurnEnd:cursor.latestTurnEnd,openTurnId:cursor.active?.turnId,
+      turns:[...cursor.turns],bytesRead,...(cursor.targets?{completedTargets:[...cursor.targets.completed]}:{})};
   }catch{cursors.delete(key);return empty('unavailable');}
   finally{if(fd.fd!==-1)await fd.close();}
 }

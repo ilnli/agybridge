@@ -131,6 +131,41 @@ test('超大回执的尾行在补上换行前保持待写，完整后才报告�
   assert.equal((await readCodexHistory(file,id)).status,'unsupported');
 });
 
+test('超大回执行的外部嵌套字段不能充当工具结果归属',async t=>{
+  const file=path.join(temporary(t),'large-output.jsonl'),id='nested-metadata';
+  const call={type:'response_item',payload:{type:'function_call',call_id:'ordinary',name:'exec_command'}};
+  const output={payload:{type:'function_call_output'},type:'response_item',metadata:{call_id:'ordinary',text:'x'.repeat(3*1024*1024)}};
+  writeFileSync(file,[{type:'session_meta',payload:{id}},call,output].map(v=>JSON.stringify(v)).join('\n')+'\n');
+  let evidence=await readCodexHistory(file,id);
+  for(let i=0;i<20&&!evidence.complete&&evidence.status==='supported';i++)evidence=await readCodexHistory(file,id);
+  assert.equal(evidence.status,'unsupported');assert.equal(evidence.complete,false);
+});
+
+test('超大普通行仍核验跨块 UTF-8，完整坏行不能证明回执缺席',async t=>{
+  const file=path.join(temporary(t),'large-utf8.jsonl'),id='large-utf8';
+  const header=JSON.stringify({type:'session_meta',payload:{id}})+'\n';
+  const padding=JSON.stringify({type:'event_msg',payload:{type:'agent_message',message:'甲😀'.repeat(400_000)}});
+  const scan=async()=>{
+    let evidence=await readCodexHistory(file,id);
+    for(let i=0;i<20&&evidence.status==='supported'&&!evidence.complete;i++)evidence=await readCodexHistory(file,id);
+    return evidence;
+  };
+  writeFileSync(file,header+padding+'\n');assert.equal((await scan()).complete,true);
+  appendFileSync(file,Buffer.concat([Buffer.from(padding.slice(0,-3)),Buffer.from([0xc3,0x22,0x7d,0x7d,10])]));
+  assert.equal((await scan()).status,'unavailable');
+});
+
+test('长会话头可从任意旧读入口核验，原位重写使已保存的接缝失效',async t=>{
+  const file=path.join(temporary(t),'long-head.jsonl'),id='long-head';
+  const line=(type:string,payload:object)=>JSON.stringify({type,payload})+'\r\n';
+  const header=' \r\n'+line('session_meta',{id,base_instructions:'原生指令😀'.repeat(12000)});
+  writeFileSync(file,header+line('event_msg',{type:'task_started',turn_id:'old'}));
+  const old=await readCodexHistory(file,id,{tail:true});assert.equal(old.complete,true);assert.ok(old.cursor?.seam);
+  writeFileSync(file,header+line('event_msg',{type:'task_started',turn_id:'new-and-longer'}));
+  const resumed=await readCodexHistory(file,id,{cursor:old.cursor});assert.equal(resumed.status,'unavailable');
+  assert.equal((await readCodexHistory(file,id,{tail:true})).complete,true);
+});
+
 test('按时间补证跨越旧回执后的长输出，轮换或同文件重写后从新历史核验',async t=>{
   const file=path.join(temporary(t),'since-reopen.jsonl'),id='since-reopen',since=Date.parse('2026-11-26T10:00:00Z');
   const write=(label:string,filler:number)=>{
@@ -172,6 +207,30 @@ test('回收补证无法及时定位早先轮次时，尾部正向回执仍可�
     assert.deepEqual(result.receipts.map(value=>value.messageId),['received']);
     assert.equal(result.complete,false);assert.equal(result.cursor,undefined);
   }finally{t.mock.restoreAll();}
+});
+
+test('持久回执接受 AGY 工具的原生命名空间并拒绝不符的显式结果',async t=>{
+  const dir=temporary(t),id='tool-namespaces',meta={type:'session_meta',payload:{id}},callId='call';
+  const cases=[
+    ['receive_messages','mcp__agy','mcp__agy__receive_messages',undefined,true],
+    ['mcp__agy__read_messages',undefined,'read_messages','mcp__agy',true],
+    ['receive_messages','agy',undefined,'mcp__agy',true],
+    ['receive_messages','other',undefined,undefined,false],
+    ['mcp__agy__receive_messages','other',undefined,undefined,false],
+    ['receive_messages','agy','receive_messages','other',false],
+    ['receive_messages','agy',undefined,'other',false],
+    ['receive_messages','mcp__agy','read_messages','agy',false],
+    ['read_messages','agy','mcp__other__read_messages',undefined,false],
+  ] as const;
+  for(const [index,[name,namespace,outputName,outputNamespace,valid]] of cases.entries()){
+    const file=path.join(dir,String(index)+'.jsonl');
+    const rows=[meta,{type:'response_item',payload:{type:'function_call',call_id:callId,name,namespace}},
+      {type:'response_item',payload:{type:'function_call_output',call_id:callId,name:outputName,namespace:outputNamespace,output:{messages:[{message_id:'native'}]}}}];
+    writeFileSync(file,rows.map(row=>JSON.stringify(row)).join('\n')+'\n','utf8');
+    const evidence=await readCodexHistory(file,id);
+    assert.equal(evidence.complete,true,String(index));
+    assert.deepEqual(evidence.receipts.map(receipt=>receipt.messageId),valid?['native']:[],String(index));
+  }
 });
 
 test('旧版修复扫描检查点保留跨批调用配对，缓存被释放后仍可继续验证',async t=>{
@@ -235,10 +294,10 @@ test('普通输出按旧版解码结果保留检查点，跨块与缓存释放�
   };
   const dir=temporary(t),file=path.join(dir,'ordinary-checkpoint.jsonl'),sessionId='ordinary-checkpoint',turnId='ordinary-turn';
   const rows:any[]=[{type:'session_meta',payload:{id:sessionId}},{type:'event_msg',payload:{type:'task_started',turn_id:turnId}}];
-  const calls=new Map<string,{count:number;receive:boolean;turnId:string}>(),outputs=new Map<string,{count:number;ids:string[];itemId:string;afterCall:boolean}>(),receipts:any[]=[];
+  const calls=new Map<string,{count:number;receive:boolean;turnId:string;tool?:'receive_messages'}>(),outputs=new Map<string,{count:number;ids:string[];itemId:string;afterCall:boolean}>(),receipts:any[]=[];
   const call=(id:string,receive:boolean,name?:string)=>{
     rows.push({type:'response_item',payload:{type:'function_call',call_id:id,name:name??(receive?'receive_messages':'exec_command'),namespace:receive?'agy':'functions'}});
-    calls.set(id,{count:(calls.get(id)?.count??0)+1,receive,turnId});
+    calls.set(id,{count:(calls.get(id)?.count??0)+1,receive,turnId,...(receive?{tool:'receive_messages' as const}:{})});
   };
   const output=(id:string,value:unknown,extra:Record<string,unknown>={},valid=true)=>{
     rows.push({type:'response_item',payload:{type:'function_call_output',call_id:id,output:value,...extra}});

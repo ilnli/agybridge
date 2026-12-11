@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import {atomicJson,readJson,sameDirectory} from '../shared/files.js';
 import {CLI_PATH,PACKAGE_ROOT} from '../shared/package-location.js';
-import { cacheBelongsTo, inside, managedMarker } from './installation.js';
-import { liveProcess, processIdentity } from '../process/process.js';
+import { cacheBelongsTo, inside, managedMarker, matchesManagedMarker } from './installation.js';
+import { liveProcess, processIdentity, processArguments, probeProcesses, type ProcessIdentity } from '../process/process.js';
+import {ownedProcesses,ownedRecordPredatesBoot,currentLinuxBootId} from '../process/owned-processes.js';
+import type {BrokerOwnerRecord} from '../ipc/broker-owner.js';
 import {BridgeError} from '../shared/errors.js';
 import { resolveNodeRuntime } from './node-runtime.js';
 import { retryWindowsFileOperation } from '../storage/atomic-file.js';
@@ -18,8 +20,12 @@ export interface RuntimeReference {buildId:string;directory:string;entry:string;
 export interface RuntimeManifest {owner:typeof OWNER;buildId:string;version:string;files:Record<string,string>;dependencies:Record<string,string>}
 export interface RuntimeCandidate extends RuntimeReference {manifest:RuntimeManifest;reused:boolean;source:string}
 export interface RuntimePointer extends RuntimeReference {owner:string;node:string;home:string;source?:string;previous?:RuntimeReference}
-interface RuntimeProcess {owner:string;pid:number;generation:string;entry:string;buildId?:string}
+export interface RuntimeProcess {
+  owner:string;pid:number;generation:string;entry:string;buildId?:string;
+  role?:'broker';lockAware?:1;
+}
 export interface InstallReceipt {owner:string;buildId:string;roots:{directory:string;files:Record<string,string>}[]}
+const runtimeProcessFile=(home:string,pid:number,generation:string)=>path.join(home,'run','runtime-'+pid+'-'+generation.replace(/[^\w-]/g,'_')+'.json');
 
 export function runtimeEntriesChanged(previous:RuntimeManifest|undefined,candidate:RuntimeCandidate,entries:string[]):boolean{
   const pending=[...entries],seen=new Set<string>();
@@ -57,7 +63,16 @@ export function ownsRuntime(home:string,directory:string):boolean{
   try{return inside(root,directory)&&sameDirectory(path.dirname(directory),root)&&inside(realpathSync.native(root),realpathSync.native(directory))&&readJson<any>(path.join(directory,'.agybridge-runtime.json')).owner===managedMarker(home)&&runtimeManifest(directory)?.buildId===path.basename(directory);}catch{return false;}
 }
 export function activeRuntime(home:string):RuntimePointer|undefined{
-  try{const value=readJson<RuntimePointer>(path.join(home,'bin','runtime.json'));return value.owner===managedMarker(home)?value:undefined;}catch{return;}
+  try{const value=readJson<RuntimePointer>(path.join(home,'bin','runtime.json'));return matchesManagedMarker(value.owner,home)?value:undefined;}catch{return;}
+}
+
+export function pendingBrokerRuntime(home:string,buildId:string):{entry:string;manifest:RuntimeManifest}|undefined{
+  const current=activeRuntime(home);
+  if(!current||current.buildId!==buildId||!ownsRuntime(home,current.directory))return;
+  const entry=path.join(current.directory,'agybridge.mjs'),manifest=runtimeManifest(current.directory);
+  if(manifest?.buildId!==buildId||!manifest.files['agybridge.mjs']||!sameDirectory(current.entry,entry)||
+    !lstatSync(entry,{throwIfNoEntry:false})?.isFile())return;
+  return {entry,manifest};
 }
 export function installedEntry(home:string):{node:string;entry:string}{const current=activeRuntime(home);return current?{node:resolveNodeRuntime(current.node),entry:current.entry}:{node:process.execPath,entry:CLI_PATH};}
 export function publishSource(home:string,from?:string):{directory:string;repair:boolean}{
@@ -108,9 +123,62 @@ export function pointerDetails(home:string,candidate:RuntimeCandidate):Record<st
   const old=activeRuntime(home),previous=old?.buildId===candidate.buildId?old.previous:old?.buildId&&old.directory?{buildId:old.buildId,directory:old.directory,entry:old.entry,version:old.version}:undefined;
   return{buildId:candidate.buildId,directory:candidate.directory,version:candidate.version,source:candidate.source,...(previous?{previous}:{})};
 }
-export async function registerRuntimeProcess(home:string):Promise<{file:string;record:RuntimeProcess}>{
-  const generation=(await processIdentity(process.pid)).startedAt,buildId=runtimeManifest()?.buildId,record={owner:managedMarker(home),pid:process.pid,generation,entry:CLI_PATH,...(buildId?{buildId}:{})};
-  const file=path.join(home,'run',`runtime-${process.pid}-${generation.replace(/[^\w-]/g,'_')}.json`);atomicJson(file,record);return{file,record};
+export async function registerRuntimeProcess(home:string,options?:{role:'broker';lockAware:true}):Promise<{file:string;record:RuntimeProcess}>{
+  const generation=(await processIdentity(process.pid)).startedAt,buildId=runtimeManifest()?.buildId;
+  const record:RuntimeProcess={owner:managedMarker(home),pid:process.pid,generation,entry:CLI_PATH,
+    ...(buildId?{buildId}:{}),...(options?{role:options.role}:{}),...(options?.role==='broker'?{lockAware:1}:{})};
+  const file=runtimeProcessFile(home,process.pid,generation);atomicJson(file,record);return{file,record};
+}
+
+export function runtimeProcessRecords(home:string):{records:{file:string;record:RuntimeProcess}[];notes:string[]}{
+  const run=path.join(home,'run'),records:{file:string;record:RuntimeProcess}[]=[],notes:string[]=[];
+  let names:string[];
+  try{names=readdirSync(run);}catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')return{records,notes};throw error;
+  }
+  for(const name of names.filter(value=>/^runtime-\d+-.+\.json$/.test(value))){
+    const file=path.join(run,name);
+    try{
+      if(!lstatSync(file).isFile())throw new Error('非普通文件');
+      const record=readJson<RuntimeProcess>(file);
+      if(!matchesManagedMarker(record?.owner,home)||!Number.isSafeInteger(record.pid)||record.pid<=0||
+        typeof record.generation!=='string'||!record.generation||typeof record.entry!=='string'||!path.isAbsolute(record.entry)||
+        (record.role!==undefined&&record.role!=='broker')||
+        (record.lockAware!==undefined&&(record.lockAware!==1||record.role!=='broker'))||
+        path.basename(runtimeProcessFile(home,record.pid,record.generation))!==name)throw new Error('字段无效');
+      records.push({file,record});
+    }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')notes.push('无法核验运行时登记 '+name+'。');}
+  }
+  return{records,notes};
+}
+
+export async function requireNoOtherBroker(home:string,self?:Pick<ProcessIdentity,'pid'|'startedAt'>,previous?:BrokerOwnerRecord):Promise<void>{
+  const snapshot=ownedProcesses(home),identities=new Map<string,{pid:number;procStart:string}>();
+  if(snapshot.notes.length)throw new BridgeError('broker_legacy_unverified','协调器归属记录无法核验；未启动第二个协调器，请运行 agybridge doctor。');
+  const add=(pid:number,startedAt:string)=>{
+    if(previous?.state==='released'&&previous.pid===pid&&previous.startedAt===startedAt)return;
+    if(self?.pid!==pid||self.startedAt!==startedAt)identities.set(pid+':'+startedAt,{pid,procStart:startedAt});
+  };
+  for(const record of snapshot.records)if(record.role==='broker'&&!ownedRecordPredatesBoot(record))add(record.identity.pid,record.identity.startedAt);
+  const runtime=runtimeProcessRecords(home);
+  if(runtime.notes.length)throw new BridgeError('broker_legacy_unverified',runtime.notes.join('；'));
+  for(const {record:row} of runtime.records){
+    if(!row.role){
+      const known=snapshot.records.find(record=>!ownedRecordPredatesBoot(record)&&record.identity.pid===row.pid&&record.identity.startedAt===row.generation);
+      if(known&&known.role!=='broker')continue;
+      if(!known)try{
+        const identity=await processIdentity(row.pid);
+        if(identity.startedAt!==row.generation)continue;
+        const args=await processArguments(identity,1500),entry=args.findIndex(arg=>sameDirectory(arg,row.entry));
+        if(entry>=0&&args[entry+1]&&args[entry+1]!=='service'&&args[entry+1]!=='service-launch')continue;
+      }catch(error){if((error as {code?:string}).code==='process_missing')continue;}
+    }
+    add(row.pid,row.generation);
+  }
+  if(previous&&previous.state!=='released'&&!(previous.bootId&&currentLinuxBootId()&&previous.bootId!==currentLinuxBootId()))add(previous.pid,previous.startedAt);
+  const candidates=[...identities.values()],states=await probeProcesses(candidates,1500);
+  const retained=candidates.filter((_value,index)=>states[index]!=='dead');
+  if(retained.length)throw new BridgeError('broker_legacy_unverified','原协调器仍存活或身份尚未确认（PID '+retained.map(value=>value.pid).join(', ')+'）；本次未重复启动。请运行 agybridge doctor，或使用显式修复命令。');
 }
 export async function pruneRuntimes(home:string,removeAll=false):Promise<{removed:string[];protected:string[];notes:string[]}>{
   const root=path.join(home,'runtime'),run=path.join(home,'run'),pointer=activeRuntime(home),keep=new Set<string>(),protectedDirs=new Set<string>(),notes:string[]=[],removed:string[]=[];

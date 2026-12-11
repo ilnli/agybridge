@@ -49,7 +49,7 @@ test('agybridge status 区分不可自动恢复的启动失败与可修复重试
   const peer = (name: string, extra: object = {}) => ({ id: name, name, host: name, state: 'offline', ...extra });
   const message = '上次启动后台一直没有结果，也找不到能核对的进程';
   const text = formatStatus({ paired: true, pending: 0, questions: [], self: peer('codex', { state: 'ready' }),
-    partner: peer('agy', { launchFailure: { code: 'claude_release_unresolved', message } }) });
+    partner: peer('agy', { launchFailure: { code: 'agy_release_unresolved', message } }) });
   assert.match(text, /没法自动恢复：上次启动后台一直没有结果/);
   assert.doesNotMatch(text, /修复后重试/);
   const other = formatStatus({ paired: true, pending: 0, questions: [], self: peer('codex', { state: 'ready' }),

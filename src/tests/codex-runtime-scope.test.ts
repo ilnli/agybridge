@@ -3,18 +3,20 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {chmodSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
-import {assertCodexRuntimeScope, codexHookRestartReadiness, codexMcpCommandContext, finishStoppedCodexMcp, forgetAbsentChildControls, probeCodexChildWork} from '../hosts/codex/codex-restart.js';
+import {assertCodexRuntimeScope, codexHookRestartReadiness, forgetAbsentChildControls, probeCodexChildWork, durable} from '../hosts/codex/codex-runtime-work.js';
+import {codexMcpCommandContext, finishStoppedCodexMcp} from '../hosts/codex/codex-restart.js';
 import {CodexAdapter, type CodexThread} from '../hosts/codex/adapter.js';
 import {observeCodexThreadIdentity} from '../hosts/codex/codex-evidence.js';
+import {assertIdleDuplicateCodexThread,retireIdleCodexDuplicate} from '../hosts/codex/codex-duplicate-retirement.js';
 import {preparedLaunchEnvironment, removeManagedRuntime, runtimeFor, saveManagedRuntime, type ManagedRuntime} from '../hosts/managed-runtimes.js';
 import type {LaunchProfile} from '../hosts/launch-profiles.js';
 import {managedMarker} from '../install/installation.js';
 import {RpcClient, type RpcMessage} from '../ipc/rpc.js';
 import {processIdentity} from '../process/process.js';
+import {recordSpawnedProcess} from '../process/owned-processes.js';
 import {matchesMcpCommand} from '../process/mcp-command.js';
 import {BridgeError} from '../shared/errors.js';
 import {parseCodexNativeWorkBlocker} from '../shared/codex-native-work.js';
-import {durable} from '../hosts/codex/codex-runtime-work.js';
 import {atomicJson,readJson} from '../shared/files.js';
 import {DEFAULT_CONFIG,DEFAULT_RETENTION} from '../config/defaults.js';
 import {type Endpoint,type Peer} from '../types.js';
@@ -45,7 +47,8 @@ function native(t:TestContext,values:CodexThread[],loaded=values.map(thread=>thr
   },()=>{});t.after(()=>rpc.close());
   const home=temporary(t),runtime:ManagedRuntime={id:randomUUID(),peerId:'member',owner:managedMarker(home),kind:'owned',state:'ready',endpoint:'private',pid:1,procStart:'native-1',createdAt:1};
   saveManagedRuntime(home,runtime);
-  const scope=(generation=runtime)=>assertCodexRuntimeScope(rpc,'root',{
+  const scope=(generation=runtime,deliveryChildren?:readonly string[])=>assertCodexRuntimeScope(rpc,'root',{
+    deliveryChildren,
     observed:ids=>forgetAbsentChildControls(home,generation,id=>ids.has(id)),
     probe:(id,thread)=>probeCodexChildWork(home,generation,id,async()=>loaded.includes(id),(method,beforeSend)=>rpc.request(method,{threadId:id,limit:1},{timeout:20,beforeSend}),()=>{},thread),
   });
@@ -59,8 +62,39 @@ function native(t:TestContext,values:CodexThread[],loaded=values.map(thread=>thr
   });
   return{rpc,home,runtime,threads,queue,terminals,calls,scope,readiness,controlTimeouts,silence:(method?:string)=>{silent=method;},replyTerminals:(reply:typeof terminalReply)=>{terminalReply=reply;}};
 }
+const historyHeader=(id:string)=>JSON.stringify({type:'session_meta',payload:{id}})+'\n';
 const child=(id:string,parent='root',status='idle'):CodexThread=>({id,cwd:'/project',parentThreadId:parent,status:{type:status}});
 const root:CodexThread={id:'root',cwd:'/project',status:{type:'idle'}};
+
+for(const loadedChild of [true,false])test('投递核验返回同宿主子线程的完整持久快照：'+(loadedChild?'已加载':'已卸载'),async t=>{
+  const nested={...child('delivery-child','root',loadedChild?'idle':'notLoaded'),turns:[{id:'child-final',status:'completed'}]};
+  const f=native(t,[root,nested],loadedChild?['root',nested.id]:['root']);
+  nested.path=path.join(f.home,'delivery-child.jsonl');
+  writeFileSync(nested.path,historyHeader(nested.id)+JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'child-final'}})+'\n','utf8');
+  const snapshots=await f.scope(undefined,[nested.id]);
+  assert.deepEqual(snapshots,[nested]);
+  assert.equal(f.calls.includes('thread/queue/list'),loadedChild);
+  assert.equal(f.calls.includes('thread/backgroundTerminals/list'),loadedChild);
+  assert.ok(f.calls.every(method=>['thread/list','thread/loaded/list','thread/turns/list','thread/queue/list','thread/backgroundTerminals/list'].includes(method)));
+});
+
+test('已卸载的投递子线程仍核验父链、末轮落盘和读取期间的重新加载',async t=>{
+  const loaded=['root'],nested={...child('delivery-child','root','notLoaded'),turns:[{id:'child-final',status:'completed'}]},f=native(t,[root,nested],loaded);
+  await assert.rejects(f.scope(undefined,[nested.id]),{code:'history_not_persisted'});
+  nested.path=path.join(f.home,'delivery-child.jsonl');
+  writeFileSync(nested.path,historyHeader(nested.id)+JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'child-final'}})+'\n','utf8');
+  nested.parentThreadId='foreign-root';
+  f.threads.set('foreign-root',{id:'foreign-root',cwd:'/project',status:{type:'notLoaded'}});
+  await assert.rejects(f.scope(undefined,[nested.id]),{code:'restart_verification_failed'});
+  nested.parentThreadId='root';
+  const request=f.rpc.request.bind(f.rpc);
+  t.mock.method(f.rpc,'request',async(method:string,params:any,options?:Parameters<typeof request>[2])=>{
+    const result=await request(method,params,options);
+    if(method==='thread/turns/list'&&params.threadId===nested.id)loaded.push(nested.id);
+    return result;
+  });
+  await assert.rejects(f.scope(undefined,[nested.id]),{code:'subagent_active'});
+});
 
 test('自动刷新核验整个宿主，失败轮次的后代终端仍阻止刷新，并且只显示可安全传输的信息',async t=>{
   const parent=child('parent'),grandchild={...child('grandchild','parent','systemError'),name:'子任务',turns:[{id:'last-child-turn',status:'failed'}]};
@@ -73,7 +107,7 @@ test('自动刷新核验整个宿主，失败轮次的后代终端仍阻止刷�
   assert.deepEqual(await f.readiness(),{ready:false,blocker:blocked});
   assert.equal(runtimeFor(f.home,{id:f.runtime.id})?.value.childControlChecks,undefined);
 
-  grandchild.path=path.join(f.home,'child.jsonl');writeFileSync(grandchild.path,JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last-child-turn'}})+'\n','utf8');
+  grandchild.path=path.join(f.home,'child.jsonl');writeFileSync(grandchild.path,historyHeader(grandchild.id)+JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last-child-turn'}})+'\n','utf8');
   f.terminals.clear();assert.equal((await f.readiness()).ready,true);
   f.terminals.set(grandchild.id,[terminal]);
   await assert.rejects(f.scope(),{code:'session_busy',nativeWorkBlocker:blocked});
@@ -112,21 +146,61 @@ test('子代理末轮尚未落盘时在只读就绪检查就阻止快照，补�
   let readiness=await f.readiness();assert.ok(!readiness.ready);assert.equal(readiness.code,'history_not_persisted');assert.deepEqual(readiness.blocker,{kind:'unverified',threadId:nested.id});
   const file=path.join(f.home,'child-history.jsonl');Object.assign(nested,{path:file});writeFileSync(file,'{}\n','utf8');
   readiness=await f.readiness();assert.ok(!readiness.ready);assert.equal(readiness.code,'history_not_persisted');
-  writeFileSync(file,JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'child-last-turn'}})+'\n','utf8');
+  writeFileSync(file,historyHeader(nested.id)+JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'child-last-turn'}})+'\n','utf8');
   assert.equal((await f.readiness()).ready,true);assert.ok(f.calls.every(method=>['thread/read','thread/loaded/list','thread/list','thread/turns/list','thread/queue/list','thread/backgroundTerminals/list'].includes(method)));
 });
 
 test('检查持久历史的读取也受阶段期限限制',async t=>{
-  const f=native(t,[root]),file=path.join(f.home,'large-history.jsonl');writeFileSync(file,'{}\n'.repeat(1_000_000),'utf8');
+  const f=native(t,[root]),file=path.join(f.home,'large-history.jsonl');writeFileSync(file,historyHeader(root.id)+'{}\n'.repeat(1_000_000),'utf8');
   await assert.rejects(durable({...root,path:file,turns:[{id:'last',status:'completed'}]},performance.now()+30),{code:'timeout'});
 });
 
 test('原有完整历史核验没有新增默认十秒上限，手动重启和释放仍能等待读取完成',async t=>{
   const f=native(t,[root]),file=path.join(f.home,'history.jsonl');
-  writeFileSync(file,JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last'}})+'\n','utf8');
+  writeFileSync(file,historyHeader(root.id)+JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last'}})+'\n','utf8');
   t.mock.timers.enable({apis:['setTimeout']});
   const reading=durable({...root,path:file,turns:[{id:'last',status:'completed'}]});
   t.mock.timers.tick(20000);await reading;
+});
+
+test('末轮事件必须属于当前会话且完整写入，错误身份和追加半行都阻止重启',async t=>{
+  const file=path.join(temporary(t),'current.jsonl'),thread={...root,path:file,turns:[{id:'last',status:'completed'}]};
+  const complete=JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last'}})+'\n';
+  writeFileSync(file,historyHeader('other')+complete);
+  await assert.rejects(durable(thread),{code:'history_not_persisted'});
+  writeFileSync(file,historyHeader(thread.id)+complete+'{"type":');
+  await assert.rejects(durable(thread),{code:'history_not_persisted'});
+  writeFileSync(file,historyHeader(thread.id)+complete);await durable(thread);
+});
+
+test('重复后台只有确证卸载、队列和终端为空且原末轮落盘才可退休',async t=>{
+  const loaded:string[]=[],thread={...root,status:{type:'notLoaded'},turns:[{id:'last',status:'completed'}]},f=native(t,[thread],loaded);
+  const directory=path.join(f.home,'sessions'),file=path.join(directory,root.id+'.jsonl');mkdirSync(directory);
+  f.threads.set(root.id,{...thread,path:file});
+  const history=historyHeader(root.id)+JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last'}})+'\n';
+  const inspect=()=>assertIdleDuplicateCodexThread(f.rpc,f.home,root.id,performance.now()+3000);
+  writeFileSync(file,history+'{','utf8');
+  await assert.rejects(inspect(),{code:'history_not_persisted'});
+  writeFileSync(file,history,'utf8');
+  loaded.push('foreign');await assert.rejects(inspect(),{code:'runtime_duplicate_in_use'});loaded.length=0;
+  f.queue.set(root.id,[{id:'queued'}]);await assert.rejects(inspect(),{code:'delivery_unsettled'});f.queue.clear();
+  f.terminals.set(root.id,[{processId:'terminal'}]);await assert.rejects(inspect(),{code:'session_busy'});f.terminals.clear();
+  f.replyTerminals({result:{data:[] as unknown[],nextCursor:'unknown'}});await assert.rejects(inspect(),{code:'native_work_unverified'});f.replyTerminals(undefined);
+  await inspect();
+  assert.ok(f.calls.every(method=>['thread/loaded/list','thread/read','thread/turns/list','thread/queue/list','thread/backgroundTerminals/list'].includes(method)));
+});
+
+test('重复后台登记的父进程不能代替容器构建和原生声明收据',async t=>{
+  const home=temporary(t),identity=await processIdentity(process.pid);
+  const keeper:ManagedRuntime={id:randomUUID(),owner:managedMarker(home),kind:'owned',state:'ready',endpoint:'unix://keeper',pid:identity.pid,
+    procStart:identity.startedAt,peerId:'member',sessionId:'session',configHome:home,createdAt:1};
+  const duplicate:ManagedRuntime={...keeper,id:randomUUID(),endpoint:'unix://duplicate',pid:2147483647,procStart:'recorded-native',dedicated:true};
+  saveManagedRuntime(home,keeper);saveManagedRuntime(home,duplicate);
+  await recordSpawnedProcess(home,{role:'codex-runtime',identity:{pid:duplicate.pid!,startedAt:duplicate.procStart!,parentPid:identity.pid,name:'测试后台'},
+    parent:identity,proof:{kind:'spawn',launchId:duplicate.id},peerId:duplicate.peerId,configHome:home});
+  await assert.rejects(retireIdleCodexDuplicate({home,cwd:home,keeper,duplicate,guard:()=>{},
+    connect:async()=>assert.fail('没有容器和原生声明收据时不能连接候选进程')}),{code:'runtime_duplicate_unverified'});
+  assert.equal(runtimeFor(home,{id:duplicate.id})?.value.state,'ready');
 });
 
 test('阶段预算不够一次完整子任务探针时不发送、不遗留未确认预约，下次可以重新核验',async t=>{
@@ -289,7 +363,7 @@ test('子代理排队、后台终端和未落盘末轮分别阻止停止，不�
   f.queue.clear();f.terminals.set('child',[{processId:'still-running'}]);await assert.rejects(f.scope(),{code:'session_busy'});
   f.terminals.clear();const thread=f.threads.get('child')!;thread.turns=[{id:'last-child-turn',status:'completed'}];
   await assert.rejects(f.scope(),{code:'history_not_persisted'});
-  thread.path=path.join(temporary(t),'child.jsonl');writeFileSync(thread.path,JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last-child-turn'}})+'\n','utf8');
+  thread.path=path.join(temporary(t),'child.jsonl');writeFileSync(thread.path,historyHeader(thread.id)+JSON.stringify({type:'event_msg',payload:{type:'task_complete',turn_id:'last-child-turn'}})+'\n','utf8');
   await f.scope();
 });
 

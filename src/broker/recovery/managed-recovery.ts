@@ -2,22 +2,24 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type {HealthStorage} from '../health/contracts.js';
 import type { Endpoint, Host, Pair, Peer } from '../../types.js';
-import {BridgeError,DeliveryError,describeError} from '../../shared/errors.js';
+import {BridgeError,DeliveryError,describeError,sessionObservationPending} from '../../shared/errors.js';
 import { normalizedHome } from '../../integration/hooks/session-bindings.js';
 import { deterministicLaunchFailure, type LaunchPark } from '../../hosts/launch-park.js';
 import { retryableRestartConfigFailure } from '../../hosts/launch-failure.js';
 import { codexRecycleCompleted, codexRecycleFenced, type CodexRecycleOperation, type CodexRecycleDecision } from './codex-recycle.js';
 import { RECOVER_PARTNER_DESCRIPTION, RECYCLE_CLEANUP_USER_STEP, RECYCLE_OLD_UNKNOWN_USER_STEP } from '../stuck-session-text.js';
 import { exitWaitingStep, unpairCommand } from '../../hosts/codex/codex-hook-text.js';
+import type { LaunchProfileAffinity } from '../../hosts/launch-profiles.js';
+import type { Store } from '../../storage/store.js';
 
 export interface RecoveryNotice {
   incident_id:string;partner:string;happened:string;nxbridge_did:string;
   ai_action?:string;user_step?:string;msgs:{held:number;uncertain:number};wake:boolean;
   interrupted?:{turn_id?:string;tools:string[];children:string[];effects:string};
 }
-export interface RecoveryProof {
+export interface RecoveryProof extends LaunchProfileAffinity {
   endpoint?:string;runtimeId?:string;nativeLaunchId?:string;pid?:number|null;procStart?:string|null;configHome?:string;
-  executable?:string;version?:string;profileId?:string;
+  version?:string;
 }
 interface Attempt {id:string;at:number;state:'claimed'|'ready'|'failed'|'unknown';extra:boolean;reason?:string;error?:string;user?:boolean}
 export interface RecoveryAuthorization {peerId:string;sessionId:string;configHome:string;incidentId?:string;requestId:string}
@@ -32,6 +34,9 @@ export interface ManagedIncident {
   recyclePublication?:CodexRecycleDecision;
 }
 export const managedRecoveryKey=(peerId:string)=>'managedRecovery:'+peerId;
+export function recoveryAttemptUnsettled(value:Pick<ManagedIncident,'attempts'>):boolean{
+  const state=value.attempts.at(-1)?.state;return state==='claimed'||state==='unknown';
+}
 const blocksOrdinary=(value:ManagedIncident|undefined)=>!!value?.recycle&&value.recycle.phase!=='handback'&&!codexRecycleCompleted(value);
 const delays=[0,30000,120000];
 const preconditions=new Set(['launch_proxy_unavailable','launch_probe_unavailable','bootstrap_required','foreground_active','session_changed']);
@@ -41,13 +46,33 @@ export function recoveryPrecondition(error:unknown):boolean{
   if(retryableRestartConfigFailure(code)||preconditions.has(code??''))return true;
   return /(?:workspace|directory|project).{0,60}(?:not trusted|untrusted)|no rollout found|session.{0,30}not found|failed to (?:load|parse).{0,30}config/i.test(describeError(error));
 }
+export function recoveryResultUncertain(error:unknown):boolean{
+  const code=(error as {code?:string}|null)?.code;
+  return sessionObservationPending(code)||['runtime_launch_unconfirmed','recovery_uncertain','process_identity_unknown','timeout'].includes(code??'');
+}
+type RecoveryExitStore=Pick<Store,'pairFor'>;
 
-export function recoveryUserStep(peer:Pick<Peer,'host'|'cwd'>,incident:ManagedIncident):string|undefined{
+function recoveryExitFor(store:RecoveryExitStore,peerId:string,expected?:Pick<ManagedIncident,'pairId'>):string|undefined{
+  const pair=store.pairFor(peerId);
+  if(!pair||expected&&pair.id!==expected.pairId)return;
+  return unpairCommand(peerId);
+}
+
+export function unknownRecoveryUserStep(sessionId:string,exit?:string,human=true):string{
+  return human?
+    `运行 agybridge status 核对上次启动结果；确认之前不要再次启动或恢复会话 ${sessionId}。`+(exit?'不想等的话，'+exitWaitingStep(exit):''):
+    `Tell the user: run agybridge status to check the last launch outcome. Wait for confirmation before starting or resuming session ${sessionId}.`+(exit?' To stop waiting, '+exitWaitingStep(exit,false)+'.':'');
+}
+
+export function recoveryUserStep(store:RecoveryExitStore,peer:Pick<Peer,'host'|'cwd'>,incident:ManagedIncident,human=true):string|undefined{
   if(incident.state==='exhausted')return `如需手动恢复，在独立终端运行 agybridge open ${peer.host} --member ${incident.peerId}`;
   if(incident.state!=='blocked'&&incident.state!=='unknown')return;
   const sid=incident.sessionId,home=incident.configHome?'配置目录 '+incident.configHome:'原来的配置目录',
     entry=incident.proof.executable?`原来的 ${peer.host} 入口（${incident.proof.executable}）`:`原来的 ${peer.host} 启动方式`;
-  if(incident.state==='unknown')return `运行 agybridge status 核对上次启动结果；确认之前不要再次启动或恢复会话 ${sid}。不想等的话，${exitWaitingStep(unpairCommand(incident.peerId))}`;
+  if(incident.state==='unknown'){
+    return unknownRecoveryUserStep(sid,recoveryExitFor(store,incident.peerId,incident),human);
+  }
+  if(sessionObservationPending(incident.preconditionCode))return;
   switch(incident.preconditionCode){
     case 'codex_recycle_old_holder':
       return RECYCLE_CLEANUP_USER_STEP;
@@ -65,10 +90,16 @@ export function recoveryUserStep(peer:Pick<Peer,'host'|'cwd'>,incident:ManagedIn
       const stage=incident.recycle,revision=stage?.phase==='held'?stage.basis?.decision.revision:undefined;
       return revision?`在独立终端运行 agybridge recover codex --member ${incident.peerId} --recycle --incident ${incident.id} --revision ${revision} --reason "填写原因"`:'运行 agybridge recover codex --dry-run 核对当前回收证据';
     }
-    case 'owned_profile_unverified':case 'restart_profile_unverified':case 'restart_profile_changed':
-      return `原来的设置核对不了，agybridge 不会换别的设置硬接。告诉 AGY，由它帮你查原因；确定恢复不了的话，${exitWaitingStep(unpairCommand(incident.peerId))}`;
-    case 'restart_provider_unavailable':case 'restart_provider_conflict':case 'restart_config_unavailable':case 'restart_config_probe_unavailable':case 'restart_config_probe_unsupported':
-      return `按上面的原因改好配置或 Codex 入口后，agybridge 会自动按原会话恢复，不用再运行命令；不打算改的话，${exitWaitingStep(unpairCommand(incident.peerId))}`;
+    case 'owned_profile_unverified':case 'restart_profile_unverified':case 'restart_profile_changed':{
+      const exit=recoveryExitFor(store,incident.peerId,incident);
+      return human?'原来的设置核对不了，agybridge 不会换别的设置硬接。告诉 AGY，由它帮你查原因。'+(exit?'确定恢复不了的话，'+exitWaitingStep(exit):''):
+        'Original settings cannot be verified. Preserve them and inspect the cause.'+(exit?' To stop waiting, '+exitWaitingStep(exit,false)+'.':'');
+    }
+    case 'restart_provider_unavailable':case 'restart_provider_conflict':case 'restart_config_unavailable':case 'restart_config_probe_unavailable':case 'restart_config_probe_unsupported':{
+      const exit=recoveryExitFor(store,incident.peerId,incident);
+      return human?'按上面的原因改好配置或 Codex 入口后，agybridge 会自动按原会话恢复，不用再运行命令。'+(exit?'不打算改的话，'+exitWaitingStep(exit):''):
+        'Same session auto-resumes once the original config or Codex entry is fixed.'+(exit?' To stop waiting, '+exitWaitingStep(exit,false)+'.':'');
+    }
     case 'bootstrap_required':
       return(peer.host==='codex'?'AGY 会先试着运行一次；不行的话，':'')+'在 AGY/Codex 之外的普通 PowerShell 里运行 agybridge bootstrap';
     case 'bootstrap_policy_unsupported':
@@ -97,9 +128,11 @@ export function recoveryUserStep(peer:Pick<Peer,'host'|'cwd'>,incident:ManagedIn
       return `修复${home}里的 ${peer.host} 配置文件`;
     case 'foreground_active':
       return '回到正在接手这个会话的窗口继续；那个窗口结束接手后，后台会自动恢复';
-
     case 'session_busy':case 'runtime_workload_active':
+    case 'owned_subscription_waiting':case 'owned_subscription_waiting_idle':case 'takeover_unverified':
       return;
+    case 'owned_cold_resume_unconfirmed':
+      return incident.precondition??'运行 agybridge doctor 查看详情';
     case 'codex_socket_idle_unverified':case 'runtime_workload_unverified':
       return peer.host==='codex'&&process.platform!=='win32'&&incident.proof.pid?`等后台 Codex 手上的工作做完、它启动的程序也都结束后，在终端运行 \`kill ${incident.proof.pid}\` 结束原来的后台 Codex。agybridge 确认它退出后会自动接着原会话继续，消息都还在。旧进程还在时不要另开这个会话`:'运行 agybridge doctor 查看原运行时的进程核验结果';
     case 'owner_unverified':
@@ -107,7 +140,7 @@ export function recoveryUserStep(peer:Pick<Peer,'host'|'cwd'>,incident:ManagedIn
     case 'delivery_unsettled':
       return '运行 agybridge status 核对原消息的接收情况；结果不明的发送不会自动重放';
     default:
-      return '运行 agybridge status 查看原因';
+      return '运行 agybridge doctor 查看详情';
   }
 }
 export const recoverPartnerSchema=z.object({action:z.enum(['preview','retry','result','recycle']).default('preview'),incident_id:z.string().min(1).max(128).optional(),evidence_revision:z.string().min(1).max(128).optional(),reason:z.string().trim().min(1).max(800).optional()}).strict();
@@ -115,10 +148,13 @@ export const RECOVER_PARTNER_TOOL={name:'recover_partner',description:RECOVER_PA
 
 export class ManagedRecovery {
   private stable=new Map<string,{at:number;wall:number;last:number}>();
-  private reconciled=new Set<string>();
-  private clocks=new Map<string,{wall:number;mono:number}>();
+  private reconciled=new Map<string,string>();
+  private clocks=new Map<string,{incidentId:string;wall:number;mono:number}>();
   constructor(private storage:HealthStorage,private now=Date.now,private monotonic=()=>performance.now()){}
   get(peerId:string):ManagedIncident|undefined{return this.storage.setting(managedRecoveryKey(peerId));}
+  prune(peers:ReadonlyMap<string,unknown>):void{
+    for(const records of [this.stable,this.reconciled,this.clocks])for(const id of records.keys())if(!peers.has(id))records.delete(id);
+  }
 
   authorize(peerId:string,requestId:string):RecoveryAuthorization|undefined{
     const value=this.get(peerId);
@@ -126,7 +162,30 @@ export class ManagedRecovery {
 
     return {peerId,sessionId:value.sessionId,configHome:value.configHome,...(value.state==='closed'?{}:{incidentId:value.id}),requestId};
   }
-  private save(value:ManagedIncident):void{value.updatedAt=this.now();this.storage.setSetting(managedRecoveryKey(value.peerId),value);}
+  private save(value:ManagedIncident,snapshot=value):void{
+    value.updatedAt=this.now();this.storage.setSetting(managedRecoveryKey(value.peerId),value);
+    if(value.state==='closed'){this.stable.delete(value.peerId);this.clocks.delete(value.peerId);this.reconciled.delete(value.peerId);}
+    if(snapshot!==value){
+      for(const key of Object.keys(snapshot))if(!Object.hasOwn(value,key))Reflect.deleteProperty(snapshot,key);
+      Object.assign(snapshot,value);
+    }
+  }
+  private current(value:ManagedIncident):ManagedIncident|undefined{
+    const current=this.get(value.peerId);
+    return current&&current.state!=='closed'&&current.id===value.id&&current.pairId===value.pairId&&current.sessionId===value.sessionId&&current.configHome===value.configHome?current:undefined;
+  }
+  private currentAttempt(value:ManagedIncident):ManagedIncident|undefined{
+    const current=this.current(value),expected=value.attempts.at(-1),actual=current?.attempts.at(-1);
+    if(current&&!blocksOrdinary(current)&&current.state===value.state&&actual?.id===expected?.id&&actual?.state===expected?.state)return current;
+  }
+  publishNotice(value:ManagedIncident,build:(current:ManagedIncident)=>RecoveryNotice|undefined){
+    const current=this.currentAttempt(value);if(!current)return;
+    const notice=build(current);if(!notice)return;
+    const published={...current,notice};
+    this.storage.setSetting(managedRecoveryKey(current.peerId),published);
+    value.notice=notice;
+    return published;
+  }
   updateRecycle(value:ManagedIncident,expected:CodexRecycleOperation|undefined,next:CodexRecycleOperation|undefined,commit?:(incident:ManagedIncident)=>void):ManagedIncident{
     return this.storage.transaction(()=>{
       const current=this.get(value.peerId);
@@ -161,45 +220,84 @@ export class ManagedRecovery {
   }
   lastRecycle(peerId:string):number|undefined{return this.storage.setting('codexRecycleAt:'+peerId);}
   recordRecycle(peerId:string,at:number):void{this.storage.setSetting('codexRecycleAt:'+peerId,at);this.stable.delete(peerId);}
-  observe(peer:Peer,pair:Pair,endpoint?:Endpoint,proof:RecoveryProof={}):ManagedIncident{
+  observe(peer:Peer,pair:Pick<Pair,'id'>,endpoint?:Endpoint,proof:RecoveryProof={}):ManagedIncident{
     if(!peer.sessionId)throw new BridgeError('session_missing','恢复需要原会话 ID。');
     return this.storage.transaction(()=>{
-      const previous=this.get(peer.id),home=normalizedHome(proof.configHome??endpoint?.configHome??previous?.configHome??'');
+      const previous=this.get(peer.id),sourceHome=proof.configHome||endpoint?.configHome||(previous?.sessionId===peer.sessionId?previous.configHome:undefined);
+      const home=sourceHome?normalizedHome(sourceHome):'';
       if(previous&&codexRecycleFenced(previous))return previous;
       if(previous&&previous.sessionId===peer.sessionId&&previous.configHome===home&&previous.state!=='closed'&&!codexRecycleCompleted(previous)
         &&(!previous.recycle||previous.pairId===pair.id)){
-        if(!previous.recycle)previous.pairId=pair.id;
-        this.reconcile(previous);return previous;
+        const changed=!previous.recycle&&previous.pairId!==pair.id;
+        if(changed)previous.pairId=pair.id;
+        if(!this.reconcile(previous)&&changed)this.save(previous);
+        return previous;
       }
-      const value:ManagedIncident={version:1,id:randomUUID(),peerId:peer.id,pairId:pair.id,host:peer.host,sessionId:peer.sessionId!,configHome:home,openedAt:this.now(),updatedAt:this.now(),state:'pending',proof:{endpoint:endpoint?.address,runtimeId:endpoint?.runtimeId,pid:endpoint?.pid,procStart:endpoint?.procStart,configHome:endpoint?.configHome,...proof},attempts:[],nextAt:0,noticeId:randomUUID()};
-      this.reconciled.add(value.id);this.stable.delete(peer.id);this.save(value);this.storage.event('recovery.opened',{incidentId:value.id,peerId:peer.id,sessionId:peer.sessionId});return value;
+      const value:ManagedIncident={version:1,id:randomUUID(),peerId:peer.id,pairId:pair.id,host:peer.host,sessionId:peer.sessionId!,configHome:home,openedAt:this.now(),updatedAt:this.now(),state:'pending',proof:{endpoint:endpoint?.address,runtimeId:endpoint?.runtimeId,pid:endpoint?.pid,procStart:endpoint?.procStart,...proof,configHome:proof.configHome||endpoint?.configHome},attempts:[],nextAt:0,noticeId:randomUUID()};
+      this.reconciled.set(peer.id,value.id);this.stable.delete(peer.id);this.clocks.delete(peer.id);this.save(value);this.storage.event('recovery.opened',{incidentId:value.id,peerId:peer.id,sessionId:peer.sessionId});return value;
     });
   }
-  private reconcile(value:ManagedIncident):void{
-    if(this.reconciled.has(value.id))return;this.reconciled.add(value.id);
-    if(blocksOrdinary(value))return;
+  private reconcile(value:ManagedIncident):boolean{
+    if(this.reconciled.get(value.peerId)===value.id)return false;
+    this.reconciled.set(value.peerId,value.id);
+    if(blocksOrdinary(value))return false;
     const last=value.attempts.at(-1);
     if(last?.state==='claimed'){last.state='unknown';value.state='unknown';value.error='协调器在启动结果确认前退出，先核对原生进程。';}
     else if(!value.launchPark&&(value.nextAt>this.now()||value.updatedAt>this.now()))value.nextAt=this.now()+Math.min(120000,Math.max(0,value.nextAt-value.updatedAt));
-    this.save(value);
+    this.save(value);return true;
   }
-  blocked(value:ManagedIncident,error:unknown,park?:LaunchPark):void{const current=this.get(value.peerId);if(!current||current.id!==value.id||blocksOrdinary(current))return;Object.assign(value,current);const last=value.attempts.at(-1);if(last?.state==='claimed')last.state=error instanceof DeliveryError&&error.uncertain?'unknown':'failed';value.state='blocked';value.precondition=describeError(error).slice(0,1200);value.preconditionCode=String((error as {code?:string})?.code??'precondition_failed');value.error=value.precondition;value.launchPark=park;value.nextAt=park?Number.MAX_SAFE_INTEGER:this.now()+30000;this.stable.delete(value.peerId);this.save(value);}
-  rearm(value:ManagedIncident):void{if(blocksOrdinary(this.get(value.peerId)))return;delete value.launchPark;delete value.precondition;delete value.preconditionCode;delete value.error;value.nextAt=0;if(value.state==='blocked')value.state='pending';this.save(value);}
-  due(value:ManagedIncident):boolean{if(blocksOrdinary(value)||value.launchPark)return false;const wall=this.now(),mono=this.monotonic(),prior=this.clocks.get(value.id);this.clocks.set(value.id,{wall,mono});if(prior&&Math.abs((wall-prior.wall)-(mono-prior.mono))>10000&&value.nextAt>wall+120000){value.nextAt=wall+120000;this.save(value);}return value.state!=='closed'&&value.state!=='recovering'&&!(value.state==='exhausted'&&value.attempts.filter(row=>!row.extra&&!row.user).length>=3)&&value.nextAt<=wall;}
-  absent(value:ManagedIncident):void{const current=this.get(value.peerId);if(!current||current.id!==value.id||blocksOrdinary(current))return;if(current.attempts.at(-1)?.state==='unknown'){current.attempts.at(-1)!.state='failed';current.state='pending';this.save(current);Object.assign(value,current);}}
+  blocked(value:ManagedIncident,error:unknown,park?:LaunchPark):void{
+    const current=this.currentAttempt(value);if(!current)return;
+    const last=current.attempts.at(-1);
+    if(last?.state==='claimed')last.state=error instanceof DeliveryError&&error.uncertain?'unknown':'failed';
+    if(current.state==='unknown'||last?.state==='unknown'){
+      this.failAttempt(current,error,true);
+      this.save(current,value);return;
+    }
+    const detail=error as {code?:string;recycleEvidence?:string}|null,code=String(detail?.code??'precondition_failed');
+    const preconditionCode=code==='owned_subscription_waiting'?(detail?.recycleEvidence==='loaded_unleased'?'owned_subscription_waiting_idle':
+      detail?.recycleEvidence==='cold_exhausted'?'owned_cold_resume_unconfirmed':code):code;
+    current.state='blocked';current.precondition=describeError(error).slice(0,1200);current.preconditionCode=preconditionCode;
+    current.error=current.precondition;current.launchPark=park;current.nextAt=park?Number.MAX_SAFE_INTEGER:this.now()+30000;
+    this.stable.delete(value.peerId);this.save(current,value);
+  }
+  rearm(value:ManagedIncident):void{
+    const current=this.currentAttempt(value),previous=value.launchPark,park=current?.launchPark;
+    if(!current||!previous||!park||previous.code!==park.code||previous.fingerprint!==park.fingerprint)return;
+    delete current.launchPark;delete current.precondition;delete current.preconditionCode;delete current.error;current.nextAt=0;
+    if(current.state==='blocked')current.state='pending';
+    this.save(current,value);
+  }
+  due(value:ManagedIncident):boolean{
+    const current=this.current(value);
+    if(!current||blocksOrdinary(current)||current.launchPark||current.state==='recovering'||current.state==='exhausted'&&current.attempts.filter(row=>!row.extra&&!row.user).length>=3)return false;
+    const wall=this.now(),mono=this.monotonic(),prior=this.clocks.get(value.peerId);
+    this.clocks.set(value.peerId,{incidentId:current.id,wall,mono});
+    if(prior?.incidentId===current.id&&Math.abs((wall-prior.wall)-(mono-prior.mono))>10000&&current.nextAt>wall+120000){current.nextAt=wall+120000;this.save(current,value);}
+    return current.nextAt<=wall;
+  }
+  absent(value:ManagedIncident):void{
+    const current=this.currentAttempt(value);if(!current)return;
+    const last=current.attempts.at(-1);
+    if(current.state!=='unknown'&&last?.state!=='unknown')return;
+    if(last?.state==='unknown')last.state='failed';
+    current.state='pending';this.save(current,value);
+  }
   private capKey(value:ManagedIncident):string{return'recoveryLaunches:'+JSON.stringify([process.platform,value.host,value.configHome,value.sessionId]);}
   claim(value:ManagedIncident,extraReason?:string,authorization?:RecoveryAuthorization):Attempt{
     const result=this.storage.transaction(()=>{
-      const current=this.get(value.peerId);if(!current||current.id!==value.id)throw new BridgeError('incident_changed','恢复事件已经改变。');
+      const current=this.current(value);if(!current)throw new BridgeError('incident_changed','恢复事件已经改变或结束。');
       if(blocksOrdinary(current))throw new BridgeError('recovery_in_progress','当前事件已有专用 Codex 恢复记录，未另行启动。');
       const extra=extraReason!==undefined,last=current.attempts.at(-1);
       const user=authorization?.peerId===current.peerId&&authorization.sessionId===current.sessionId&&authorization.configHome===current.configHome
         &&(!authorization.incidentId||authorization.incidentId===current.id)
         &&(current.userAuthorization?.id!==authorization.requestId||current.userAuthorization.unused);
-      if(last?.state==='claimed'||last?.state==='unknown')throw new BridgeError('recovery_uncertain','上次启动结果尚未核验，未重复启动。');
+      if(current.state==='unknown'||last?.state==='claimed'||last?.state==='unknown')throw new BridgeError('recovery_uncertain','上次启动结果尚未核验，未重复启动。');
+      const expected=value.attempts.at(-1);
+      if(current.state!==value.state||last?.id!==expected?.id||last?.state!==expected?.state)throw new BridgeError('incident_changed','启动前，恢复事件的处理阶段已经改变。');
       if(extra&&current.attempts.some(row=>row.extra))throw new BridgeError('recovery_exhausted','本次事件的额外恢复已使用，请查看已有结果。');
       if(extra&&current.attempts.filter(row=>!row.extra&&!row.user).length<3)throw new BridgeError('recovery_not_exhausted','自动恢复额度尚未用完，请先核对当前前置条件。');
-      const exhaust=(error:BridgeError,nextAt=current.nextAt)=>{current.state='exhausted';current.nextAt=nextAt;current.error=error.message;this.save(current);Object.assign(value,current);return error;};
+      const exhaust=(error:BridgeError,nextAt=current.nextAt)=>{current.state='exhausted';current.nextAt=nextAt;current.error=error.message;this.save(current,value);return error;};
       if(!extra&&!user&&current.attempts.filter(row=>!row.extra&&!row.user).length>=3)return exhaust(new BridgeError('recovery_exhausted','自动恢复已尝试三次，请查看状态或由搭档申请一次额外恢复。'));
       if(!extra&&!user&&current.nextAt>this.now())throw new BridgeError('recovery_backoff','恢复正在退避，未启动新进程。');
       const key=this.capKey(current),history=(this.storage.setting<number[]>(key)??[]).filter(at=>at>this.now()-3600000);
@@ -209,23 +307,29 @@ export class ManagedRecovery {
         current.userAuthorization={id:authorization.requestId,unused:false};current.nextAt=0;
         this.storage.event('recovery.user_authorized',{incidentId:current.id,peerId:current.peerId,requestId:authorization.requestId});
       }
-      current.attempts.push(attempt);current.state='recovering';delete current.precondition;delete current.error;
-      this.storage.setSetting(key,[...history,this.now()]);this.save(current);Object.assign(value,current);return attempt;
+      current.attempts.push(attempt);current.state='recovering';delete current.precondition;delete current.preconditionCode;delete current.error;
+      this.storage.setSetting(key,[...history,this.now()]);this.save(current,value);return attempt;
     });
 
     if(result instanceof BridgeError)throw result;
     return result;
   }
+  private failAttempt(value:ManagedIncident,error:unknown,uncertain:boolean):void{
+    delete value.precondition;delete value.preconditionCode;delete value.launchPark;
+    value.state=uncertain?'unknown':value.attempts.filter(row=>!row.extra&&!row.user).length>=3?'exhausted':'pending';
+    value.error=describeError(error).slice(0,1200);
+    value.nextAt=this.now()+(value.attempts.length?(delays[value.attempts.filter(row=>!row.extra).length]??120000):30000);
+    this.stable.delete(value.peerId);
+  }
   settled(value:ManagedIncident,error?:unknown,uncertain=false):void{
-    const current=this.get(value.peerId);if(!current||current.id!==value.id||blocksOrdinary(current))return;
+    const current=this.currentAttempt(value);if(!current)return;
     const last=current.attempts.at(-1);
     if(error){
+      uncertain||=current.state==='unknown'||last?.state==='unknown';
       if(last?.state==='claimed'){last.state=uncertain?'unknown':'failed';last.error=describeError(error).slice(0,1200);}
-      delete current.precondition;delete current.preconditionCode;delete current.launchPark;
-      current.error=describeError(error).slice(0,1200);current.state=uncertain?'unknown':current.attempts.filter(row=>!row.extra&&!row.user).length>=3?'exhausted':'pending';
-      current.nextAt=this.now()+(current.attempts.length?(delays[current.attempts.filter(row=>!row.extra).length]??120000):30000);this.stable.delete(value.peerId);
+      this.failAttempt(current,error,uncertain);
     }else{if(last?.state==='claimed'||last?.state==='unknown')last.state='ready';current.state='ready';current.nextAt=0;delete current.error;delete current.precondition;delete current.preconditionCode;delete current.launchPark;}
-    this.save(current);Object.assign(value,current);
+    this.save(current,value);
   }
   ready(peerId:string,healthy:boolean):void{
     const value=this.get(peerId);if(!value||value.state==='closed'||codexRecycleFenced(value)||value.recycle&&value.recycle.phase!=='ready')return;

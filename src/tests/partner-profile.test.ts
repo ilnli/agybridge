@@ -335,8 +335,8 @@ test('Codex 设置回读只使用对应原生证据；缺报时清除旧档位�
     writeFileSync(file,JSON.stringify({type:'session_meta',payload:{id:peer.sessionId}})+'\n'+line({...nativeSettings,service_tier:'previous-tier'})+latest,'utf8');
     const adapter=new CodexAdapter(DEFAULT_CONFIG,home);t.after(()=>adapter.close());
     const calls:{method:string;params:any}[]=[];
-    const rpc={closed:false,close:()=>{},request:async(method:string,params:any,options?:{beforeSend?:()=>void})=>{
-      options?.beforeSend?.();
+    const rpc={closed:false,close:()=>{},request:async(method:string,params:any,options?:{beforeSend?:()=>void;writeAhead?:()=>void})=>{
+      options?.beforeSend?.();options?.writeAhead?.();
       calls.push({method,params});
       if(method==='thread/settings/update')appendFileSync(file,latest,'utf8');
       return{thread:{id:peer.sessionId,path:file,status:{type:'idle'},model:'chosen',reasoningEffort:'high'},model:'chosen',reasoningEffort:'high',serviceTier:null,approvalPolicy:'never'};
@@ -384,8 +384,8 @@ test('Codex 长会话设置只读取摘要；提交前失败不暂停，提交�
   saveManagedRuntime(home,{id:endpoint.runtimeId,peerId:peer.id,owner:managedMarker(home),kind:'owned',state:'ready',endpoint:endpoint.address,pid:endpoint.pid!,procStart:endpoint.procStart!,createdAt:Date.now()});
   const adapter=new CodexAdapter(DEFAULT_CONFIG,home);t.after(()=>adapter.close());
   const calls:{method:string;params:any}[]=[];let fail:'pre'|'post'|undefined,rejected=false;
-  const rpc={closed:false,close:()=>{},request:async(method:string,params:any,options?:{beforeSend?:()=>void})=>{
-    options?.beforeSend?.();
+  const rpc={closed:false,close:()=>{},request:async(method:string,params:any,options?:{beforeSend?:()=>void;writeAhead?:()=>void})=>{
+    options?.beforeSend?.();options?.writeAhead?.();
     calls.push({method,params});if(method==='thread/read'&&(fail==='pre'||fail==='post'&&calls.some(call=>call.method==='thread/settings/update')))throw new DeliveryError(rejected?'-32602':'timeout','宿主回读失败');
     return{thread:{id:peer.sessionId,status:{type:'idle'},model:'chosen',reasoningEffort:'high'}};
   }};

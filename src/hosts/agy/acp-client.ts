@@ -179,8 +179,8 @@ export class AcpClient extends EventEmitter {
     return this.request<AcpSessionResult>('session/resume',{sessionId:params.sessionId,cwd:params.cwd,mcpServers:params.mcpServers??[],...(params._meta?{_meta:params._meta}:{})},timeoutMs);
   }
 
-  async loadSession(params:{sessionId:string;cwd:string;mcpServers?:unknown[]},timeoutMs=30000):Promise<AcpSessionResult>{
-    return this.request<AcpSessionResult>('session/load',{sessionId:params.sessionId,cwd:params.cwd,mcpServers:params.mcpServers??[]},timeoutMs);
+  async loadSession(params:{sessionId:string;cwd:string;mcpServers?:unknown[];_meta?:Record<string,unknown>},timeoutMs=30000):Promise<AcpSessionResult>{
+    return this.request<AcpSessionResult>('session/load',{sessionId:params.sessionId,cwd:params.cwd,mcpServers:params.mcpServers??[],...(params._meta?{_meta:params._meta}:{})},timeoutMs);
   }
 
   async setConfigOption(sessionId:string,configId:string,value:string,timeoutMs=15000):Promise<{configOptions?:AcpConfigOption[]}>{
@@ -191,7 +191,7 @@ export class AcpClient extends EventEmitter {
     return this.request('session/set_mode',{sessionId,modeId},timeoutMs);
   }
 
-  prompt(sessionId:string,text:string):Promise<{stopReason?:string}>{
+  prompt(sessionId:string,text:string):Promise<{stopReason?:string;messageId?:string}>{
     return this.request('session/prompt',{sessionId,prompt:[{type:'text',text}]},0);
   }
 

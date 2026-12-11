@@ -182,6 +182,10 @@ export function windowsArgument(value:string):string{
 }
 
                                               
+export function launchCachedWindowsMaintenance(_executable:string,_args:string[],_cwd:string,_env:NodeJS.ProcessEnv,_logfile:string,_deadline?:number):boolean{
+  return false;
+}
+
 export async function probeIndependentWindows(executable:string,env:NodeJS.ProcessEnv):Promise<void>{
   if(process.platform!=='win32')return;
   const tempDirectory=mkdtempSync(path.join(tmpdir(),'agybridge-context-probe-')),logfile=path.join(tempDirectory,'probe.log');

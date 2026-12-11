@@ -53,8 +53,14 @@ const blockerName=(blocker:HookRefreshBlocker,human:boolean)=>human
 
 export const unpairCommand=(memberId:string)=>`agybridge unpair --member ${memberId}`;
 export function exitWaitingStep(command:string,human=true):string{
-  return human?`运行 ${command} 解除这个配对、不再等它：原会话和历史都保留；还没发出的消息会作废（记录保留），发送结果不明的标成待核对；旧后台空闲时会被结束，确认不了的进程会保留。之后可以再选新的搭档。`
-    :`to stop waiting, user runs ${command} (unpairs; original session/history kept; unsent msgs expire, uncertain stay unknown; idle old bg may be retired; a new partner can be chosen afterwards)`;
+  return human?`运行 ${command} 解除这个配对、不再等它：原会话和历史都保留；还没发出的消息会作废（记录保留），发送结果不明的标成待核对；可安全回收的自有后台可能被结束，无法核实的进程会保留。之后可以再选新的搭档。`
+    :`user runs ${command} (unpairs; original session/history kept; unsent msgs expire, uncertain stay unknown; verified owned background may be retired if safe, unverified processes stay; a new partner can be chosen afterwards)`;
+}
+/** Formats guidance when Codex plugin hooks refresh hits the automatic retry cap. */
+export function hookRefreshRetryLimitMessage(command:string,human=false):string{
+  return human
+    ?'后台 Codex 的自动刷新几次都没成功，已停止自动重试；它仍在运行原来的版本。'+(command?`想现在换到新版本，可以等它空闲时在 Codex 之外的终端运行 ${command}；`:'')+'一直这样的话，告诉 AGY，由它帮你处理。'
+    :'Automatic refresh failed repeatedly; automatic retries stopped. The original Codex process keeps running on its current version. Find and fix the cause (restart --result, doctor)'+(command?`, then run ${command} outside Codex while the session is idle`:'')+'. Involve the user only for steps only they can do.';
 }
 
 
@@ -73,11 +79,11 @@ export function hookRefreshMessage(state:HookRefreshState,command:string,human=f
       :`auto-restart of this bg codex not attempted: could not verify it is idle/safe to restart${reason?` (${reason})`:''}; retries when state changes; delivery unaffected`+(command?`; tell user: to refresh now, run ${command} outside codex when idle; don't run it yourself`:''));
 
   if(state==='held'&&command.startsWith('agybridge unpair'))return human
-    ?'这个后台 Codex 暂时还不能按原来的设置恢复，已暂停给它投递，消息保留着；agybridge 不会换别的设置硬接，会继续自动重试，原因修好（比如把配置改回来）后会自动恢复。不想等的话，'+exitWaitingStep(command)
-    :'bg codex cannot resume with its original settings yet; delivery held (msgs kept); never relaxed; keeps retrying, auto-resumes once cause fixed (eg config restored); '+exitWaitingStep(command,false)+"; don't run it yourself";
+    ?'这个后台 Codex 暂时还不能按原来的设置恢复，已暂停给它投递，消息保留着；agybridge 不会换别的设置硬接，核实原启动结果或原因修好后会自动恢复。不想等的话，'+exitWaitingStep(command)
+    :'bg codex cannot resume with its original settings yet; delivery held (msgs kept); auto-resumes once launch outcome is verified or cause fixed. To stop waiting, '+exitWaitingStep(command,false)+"; Don't run it yourself";
   if(state==='held')return human
-    ?'这个后台 Codex 的自动重启没能确认完成，已暂停给它投递，消息都保留着，核实结果或原因修好后会自动恢复。'+(command?`等它空闲后在 Codex 之外的终端运行 ${command}，或查看 agybridge status。`:'运行 agybridge status 查看要执行的命令。')
-    :'auto-restart of this bg codex not confirmed; delivery held (msgs kept) until restart result verified; tell user: '+(command?`when idle run ${command} outside codex, or check agybridge status`:'check agybridge status for the command')+"; don't retry yourself";
+    ?'这个后台 Codex 的自动重启没能确认完成，已暂停给它投递，消息都保留着，核实结果或原因修好后会自动恢复。'+(command?`等它空闲后在 Codex 之外的终端运行 ${command}，或查看 agybridge status。`:'运行 agybridge status 查看详情。')
+    :'auto-restart of this bg codex not confirmed; delivery held (msgs kept) until restart result verified; tell user: '+(command?`when idle run ${command} outside codex, or check agybridge status`:'check agybridge status for details')+"; don't retry yourself";
 
   if(state==='service_outdated'){command||='agybridge update';return human
     ?`agybridge 后台服务还是旧版本，暂时没法自动重启这个后台 Codex：在 Codex 之外的普通终端运行一次 ${command} 让新版接手，之后会在它空闲时自动按原会话重启；如果更新本身报错，按它给出的提示处理，或运行 agybridge doctor 查看。`
@@ -88,6 +94,22 @@ export function hookRefreshMessage(state:HookRefreshState,command:string,human=f
   return human
     ?'Codex 插件更新前这个后台会话就已经在运行；它空闲后，agybridge 会按原会话自动重启它（会话和历史保留），这一步不用你操作。'
     :'codex plugin changed after this bg session started; agybridge auto-restarts it (same session) once hooks trusted + idle; no action';
+}
+
+interface HookRefreshIssue {
+  state?:HookRefreshState;
+  error_code?:string;
+  retry_command?:string;
+  exit_command?:string;
+  blocker?:HookRefreshBlocker;
+  error?:string;
+  work_blocker?:unknown;
+}
+
+/** Formats a unified hooks-refresh issue message (retry cap or state guidance). */
+export function hookRefreshIssueMessage(issue:HookRefreshIssue,human=false):string{
+  return issue.error_code==='hooks_refresh_retry_limit'?hookRefreshRetryLimitMessage(issue.retry_command??'',human):
+    hookRefreshMessage(issue.state??'waiting_idle',issue.exit_command??issue.retry_command??'',human,issue.blocker,issue.error,hookRefreshWorkBlocker(issue.work_blocker));
 }
 
 

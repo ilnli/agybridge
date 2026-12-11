@@ -6,6 +6,7 @@ export interface CustodyOffer extends OwnedCodexLease {
   groupId:string;
   configHome?:string;
   profile?:SessionProfile;
+  profileFailureCode?:string;
 }
 
 export interface ParkedCustody {

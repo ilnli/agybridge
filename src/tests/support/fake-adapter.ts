@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import type { DeliveryResult, Endpoint, Message, Peer, PermissionClass, RegisterInput } from '../../types.js';
 import { CodexAdapter, type CodexContextReceipt } from '../../hosts/codex/adapter.js';
 import type { RuntimeAvailability } from '../../broker/health/contracts.js';
-import type { TurnHealth } from '../../broker/health/turn-health.js';
+import type { DeliveryTurnEvidence, TurnHealth } from '../../broker/health/turn-health.js';
 import { registration } from './registration.js';
 
 export class FakeAdapter extends EventEmitter{
@@ -17,8 +17,10 @@ export class FakeAdapter extends EventEmitter{
   attachFailure?:Error;
   restoreRegisteredRoute=CodexAdapter.prototype.restoreRegisteredRoute;
   bootstrapProbeKey?:CodexAdapter['bootstrapProbeKey'];
+  deliveryTurnSubscription?:CodexAdapter['deliveryTurnSubscription'];
   ensured=0;
   woken:Peer[]=[];
+  continuations:{peerId:string;cause:'partner'|'notice'|'children'|'queue'}[]=[];
   connected:string[]=[];
   private injectionReceipts:(CodexContextReceipt&{callId:string})[]=[];
   private injectionTurn=0;
@@ -26,6 +28,7 @@ export class FakeAdapter extends EventEmitter{
   injected:{callId:string;output:string}[]=[];
   healthMap=new Map<string,TurnHealth>();
   healthOf(peerId:string):TurnHealth|undefined{return this.healthMap.get(peerId);}
+  deliveryTurn(_peer:Peer,_endpoint?:Endpoint):DeliveryTurnEvidence|undefined{return undefined;}
   async injectionState(peer:Peer,_endpoint:Endpoint){return{thread:{id:peer.sessionId!,cwd:peer.cwd,status:{type:peer.state==='busy'?'active':'idle'},turns:this.injectionTurn?[{id:'injection-turn-'+this.injectionTurn,status:'completed'}]:[]},history:{status:'supported' as const,receipts:this.injectionReceipts,calls:this.injectionReceipts.map(receipt=>receipt.callId),cursor:{dev:1,ino:1,offset:0},complete:true}};}
   async inject(peer:Peer,_endpoint:Endpoint,callId:string,output:string){
     if(this.fail)throw this.fail;
@@ -34,7 +37,7 @@ export class FakeAdapter extends EventEmitter{
     for(const message of value.messages??[]){this.injectionReceipts.push({messageId:message.message_id,callId,turnId:'persisted-history',itemId:callId});this.delivered.push({id:message.message_id,body:message.message,to:peer.id} as Message);}
     for(const notice of value.notices??[]){this.injectionReceipts.push({messageId:notice.notice_id,callId,turnId:'persisted-history',itemId:callId});this.injectedNotices.push({id:notice.notice_id,body:notice.message});}
   }
-  async continueInjected(peer:Peer,_endpoint:Endpoint){if(this.fail)throw this.fail;this.woken.push(peer);return'injection-turn-'+(++this.injectionTurn);}
+  async continueInjected(peer:Peer,_endpoint:Endpoint,cause:'partner'|'notice'|'children'|'queue'='partner'){if(this.fail)throw this.fail;this.continuations.push({peerId:peer.id,cause});this.woken.push(peer);return'injection-turn-'+(++this.injectionTurn);}
   async probe(_peer:Peer):Promise<RuntimeAvailability>{return{state:'reachable',reasons:[],checked_at:Date.now()};}
   async connect(address:string){this.connected.push(address);return{request:async()=>({})};}
   async routeExited(_peer:Peer,_endpoint:Endpoint):Promise<boolean>{return false;}

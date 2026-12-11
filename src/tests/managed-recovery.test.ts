@@ -7,6 +7,7 @@ import { Takeovers, recordManagedAdoption, foregroundMatchesTakeover } from '../
 import { writeHosting } from '../broker/recovery/session-hosting.js';
 import {deliveryHealthKey,type RuntimeNotice} from '../broker/health/contracts.js';
 import { RECYCLE_CLEANUP_USER_STEP, RECYCLE_OLD_UNKNOWN_USER_STEP } from '../broker/stuck-session-text.js';
+import { administrativeTarget } from '../broker/pairing/admin-target.js';
 
 test('普通托管接续取得新订阅后按原回收尝试结算未知消息一次',async t=>{
   let now=Date.now();t.mock.method(Date,'now',()=>now);
@@ -148,14 +149,14 @@ test('恢复步骤直接对用户说当前这一步，只写用到的目录、�
     [['owned_profile_unverified','restart_profile_unverified','restart_profile_changed'],/原来的设置核对不了.*告诉 AGY，由它帮你查原因.*运行 agybridge unpair --member [0-9a-f-]+ 解除这个配对/],
     [['restart_provider_unavailable','restart_provider_conflict','restart_config_unavailable','restart_config_probe_unavailable'],/改好配置或 Codex 入口后.*自动按原会话恢复.*不打算改的话，运行 agybridge unpair --member [0-9a-f-]+ 解除这个配对/],
     [['foreground_active'],/回到正在接手这个会话的窗口/],
-    [['session_changed','future_precondition'],/^运行 agybridge status 查看原因$/]
+    [['session_changed','future_precondition'],/^运行 agybridge doctor 查看详情$/]
   ];
   for(const host of ['agy','codex'] as const){
     const peer={...(host==='agy'?f.c:f.x),cwd:`Q:/原工程/${host} workspace`},
       incident=recovery.observe(peer,pair,undefined,{configHome:`Q:/原配置/${host} home`,executable:`Q:/原入口/${host} wrapper.cmd`});
     incident.state='blocked';
     for(const [codes,expected] of families)for(const code of codes){
-      incident.preconditionCode=code;const step=recoveryUserStep(peer,incident)!;
+      incident.preconditionCode=code;const step=recoveryUserStep(f.store,peer,incident)!;
       assert.match(step,expected,host+':'+code);assert.doesNotMatch(step,/请用户|AI/,host+':'+code);
 
       if(['workspace_untrusted','trust_required'].includes(code))for(const part of [peer.cwd,incident.configHome,incident.proof.executable!,peer.host])assert.ok(step.includes(part),host+':'+code);
@@ -179,14 +180,14 @@ test('后一次失败清除已经过时的前置原因及文件等待，不沿�
 test('未知启动结果覆盖陈旧前置失败，非阻塞状态清除用户步骤且不虚构路径',t=>{
   const f=fixture(t),pair=f.store.pair(f.c.id,f.x.id),incident=new ManagedRecovery(f.store).observe(f.x,pair);
   incident.state='blocked';incident.preconditionCode='bootstrap_required';
-  assert.equal(recoveryUserStep(f.x,incident),'AGY 会先试着运行一次；不行的话，在 AGY/Codex 之外的普通 PowerShell 里运行 agybridge bootstrap');
-  assert.equal(recoveryUserStep(f.c,incident),'在 AGY/Codex 之外的普通 PowerShell 里运行 agybridge bootstrap');
+  assert.equal(recoveryUserStep(f.store,f.x,incident),'AGY 会先试着运行一次；不行的话，在 AGY/Codex 之外的普通 PowerShell 里运行 agybridge bootstrap');
+  assert.equal(recoveryUserStep(f.store,f.c,incident),'在 AGY/Codex 之外的普通 PowerShell 里运行 agybridge bootstrap');
   incident.state='unknown';
-  const unknown=recoveryUserStep(f.x,incident)!;assert.match(unknown,/agybridge status 核对上次启动结果.*不要再次启动或恢复会话/);assert.doesNotMatch(unknown,/bootstrap/);
-  for(const state of ['pending','recovering','ready','closed'] as const){incident.state=state;assert.equal(recoveryUserStep(f.x,incident),undefined);}
-  incident.state='exhausted';assert.match(recoveryUserStep(f.x,incident)!,/独立终端运行 agybridge open codex --member/);
+  const unknown=recoveryUserStep(f.store,f.x,incident)!;assert.match(unknown,/agybridge status 核对上次启动结果.*不要再次启动或恢复会话/);assert.doesNotMatch(unknown,/bootstrap/);
+  for(const state of ['pending','recovering','ready','closed'] as const){incident.state=state;assert.equal(recoveryUserStep(f.store,f.x,incident),undefined);}
+  incident.state='exhausted';assert.match(recoveryUserStep(f.store,f.x,incident)!,/独立终端运行 agybridge open codex --member/);
   incident.state='blocked';incident.preconditionCode='launch_profile_missing';incident.configHome='';delete incident.proof.executable;
-  const missing=recoveryUserStep(f.x,incident)!;assert.match(missing,/原来的 codex 启动方式/);assert.doesNotMatch(missing,/undefined|~\//);
+  const missing=recoveryUserStep(f.store,f.x,incident)!;assert.match(missing,/原来的 codex 启动方式/);assert.doesNotMatch(missing,/undefined|~\//);
 });
 
 test('确定的启动前置失败跨重启和时钟变化保持暂停，只在输入变化后重新准入',t=>{
@@ -310,14 +311,17 @@ test('同一故障更新结构化唤醒并在最终准入记录，普通故障�
   const rows=f.store.setting<any>(deliveryHealthKey(pair.id,f.c.id)).notices;assert.equal(rows.filter((value:any)=>value.source==='managed_recovery').length,1);
 });
 
-test('仅发给 Claude 的 bootstrap 阻塞可被动取件，状态更新清除旧级别与动作且不消耗额度',t=>{
+test('仅发给 AGY 的 bootstrap 阻塞可被动取件，状态更新清除旧级别与动作且不消耗额度',t=>{
   const f=fixture(t),pair=f.store.pair(f.c.id,f.x.id),peer=f.store.updatePeer(f.x.id,{owner:'nxbridge'}),engine=f.broker.managedRecovery,
     incident=(lifecycle(f.broker) as any).recoveryIncident(peer) as ManagedIncident;
   const pending=f.store.accept(pair,f.c,'故障期间保留的消息','bootstrap-held');
   engine.blocked(incident,new BridgeError('bootstrap_required','独立启动尚未核验'));
   const interrupted={turn_id:'original-turn',tools:['原工具'],children:['原子代理'],effects:'prior tool effects require history inspection; nothing replayed'};
   incident.notice!.interrupted=interrupted;const happened=incident.notice!.happened;
-  const publish=(did:string)=>(lifecycle(f.broker) as any).publishRecovery(incident,peer,did),
+  const publish=(did:string)=>{
+      f.store.setSetting(managedRecoveryKey(peer.id),incident);
+      (lifecycle(f.broker) as any).publishRecovery(incident,peer,did);
+    },
     rows=()=>f.store.setting<{notices:RuntimeNotice[]}>(deliveryHealthKey(pair.id,f.c.id))!.notices,
     current=()=>rows().find(row=>row.id===incident.noticeId)!;
   publish('等待独立启动');
@@ -345,7 +349,7 @@ test('仅发给 Claude 的 bootstrap 阻塞可被动取件，状态更新清除�
   assert.equal(admitted.notice!.wake,true);assert.deepEqual(admitted.notice!.interrupted,interrupted);assert.equal(admitted.attempts.length,1);
 });
 
-test('发给 Codex 的 bootstrap 阻塞保留诊断，不提高级别或提供 Claude 执行动作',t=>{
+test('发给 Codex 的 bootstrap 阻塞保留诊断，不提高级别或提供 AGY 执行动作',t=>{
   const f=fixture(t),pair=f.store.pair(f.c.id,f.x.id),peer=f.store.updatePeer(f.c.id,{owner:'nxbridge'}),incident=(lifecycle(f.broker) as any).recoveryIncident(peer) as ManagedIncident;
   f.broker.managedRecovery.blocked(incident,new BridgeError('bootstrap_required','独立启动尚未核验'));
   (lifecycle(f.broker) as any).publishRecovery(incident,peer,'等待用户处理');
@@ -406,4 +410,23 @@ test('远程接管支持 resume --last 和选择器；活窗口的周期检查�
   leases.claim(f.x.id,lease.id,{pid:123,procStart:'foreground'});
   for(let tick=0;tick<3;tick++)assert.equal(await leases.returned(f.x.id,lease.id),false);
   assert.equal(probes,0);
+});
+
+test('旧配对未知恢复的退出命令走原解除入口，结算两种消息',async t=>{
+  const f=fixture(t),pair=f.store.pair(f.c.id,f.x.id),engine=f.broker.managedRecovery;
+  t.mock.method(f.broker,'pump',async()=>{});
+  const incident=engine.observe(f.x,pair),unsent=f.store.accept(pair,f.c,'还未发送','exit-unsent'),
+    sending=f.store.accept(pair,f.c,'发送结果未知','exit-sending');
+  assert.equal(f.store.claim(sending.id),true);
+  engine.claim(incident);engine.settled(incident,new BridgeError('timeout','隔离恢复结果未知'),true);
+  const step=lifecycle(f.broker).recoveryStatus(f.x)?.user_step??'';
+  const command=step.match(/agybridge unpair --member [0-9a-f-]+/)?.[0];
+  assert.ok(command);
+  const [,verb,...args]=command.split(' ');
+  const result=await f.broker.dispatch(verb!,await administrativeTarget(args));
+  assert.deepEqual(result,{unpaired:true,cancelled_message_ids:[unsent.id],uncertain_message_ids:[sending.id]});
+  assert.equal(f.store.pairFor(f.x.id),undefined);
+  assert.equal(f.store.message(unsent.id).state,'expired');
+  assert.equal(f.store.message(sending.id).state,'unknown');
+  assert.equal(f.store.peer(f.x.id).sessionId,f.x.sessionId);
 });

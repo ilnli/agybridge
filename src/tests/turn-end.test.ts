@@ -283,7 +283,7 @@ test('连续无动作通知回合可精确退费，发信、工具动作、未�
 test('明确提交前失败沿用同一预约重试，结果未知不重投；最后一份额度也允许原预约重试',t=>{
   const f=setup(t,1);f.finish('retry');const first=f.admit();
   f.store.transaction(()=>f.guard.notSubmitted(f.fg(),f.health.outcome(f.pair.id,f.c.id,first.id,'pending')));f.guard.refresh(f.pair);
-  assert.equal(f.guard.ready(f.pair),true);assert.deepEqual(f.pending(),[],'提交前重试也遵守现有间隔');t.mock.timers.tick(60001);
+  assert.equal(f.guard.ready(f.pair),true);assert.deepEqual(f.pending().map(notice=>notice.id),[first.id],'明确未提交不消费实际提交的间隔');
   const second=f.admit();assert.equal(second.id,first.id);assert.equal(f.guard.budget.status(f.c.id).used,1);
   f.health.outcome(f.pair.id,f.c.id,second.id,'unknown');f.guard.refresh(f.pair);assert.deepEqual(f.pending(),[]);assert.equal(f.guard.budget.status(f.c.id).used,1);
 });
@@ -323,17 +323,21 @@ test('Codex 自己的输入和 queue 来源均不补额度，真人新轮次补�
   const f=setup(t);f.store.updatePeer(f.c.id,{owner:'nxbridge'});f.store.updatePeer(f.x.id,{owner:'user'});
   const foreground=f.bg(),endpoint=f.store.endpoint(f.x.id)!;
   f.guard.budget.admit(f.x.id,'prior-effect',turnNativeScope(foreground,endpoint));
+  const legacy='known-legacy-id',future='future-legacy-id',originsKey='turnEndOrigins:'+foreground.id;
+  f.store.setSetting(originsKey,{sessionId:foreground.sessionId,ids:[legacy,future]});
   const own=await f.guard.origin(foreground,'queue'),row=(payload:object)=>JSON.stringify({timestamp:new Date().toISOString(),type:'event_msg',payload})+'\n';
+  const saved=f.store.rawSetting(originsKey);
   for(let index=0;index<300;index++)await f.guard.origin(foreground,'queue');
+  assert.equal(f.store.rawSetting(originsKey),saved,'新请求编号不会扩张持久账本');
   t.mock.timers.tick(10);
   writeFileSync(f.file,JSON.stringify({type:'session_meta',payload:{id:foreground.sessionId}})+'\n','utf8');
   const append=(turn:string,input:string,trigger='user')=>appendFileSync(f.file,row({type:'task_started',turn_id:turn,turn_attribution:{turn_id:turn,turn_trigger:trigger}})+
     row({type:'item_completed',turn_id:turn,thread_id:foreground.sessionId,item:{type:'UserMessage',client_id:input}})+row({type:'task_complete',turn_id:turn}),'utf8');
-  append('own-queue',own.clientUserMessageId);await f.guard.scan(foreground);assert.equal(f.guard.budget.status(f.x.id).used,1);
+  append('legacy-queue',legacy);append('own-queue',own.clientUserMessageId);await f.guard.scan(foreground);assert.equal(f.guard.budget.status(f.x.id).used,1);
   t.mock.timers.tick(10);append('unattested-queue','native-queue-id','queue');await f.guard.scan(foreground);assert.equal(f.guard.budget.status(f.x.id).used,1);
-  t.mock.timers.tick(10);append('human-input','native-composer-id');await f.guard.scan(foreground);assert.equal(f.guard.budget.status(f.x.id).used,0);
-  const retained=f.store.setting<{ids:string[]}>('turnEndOrigins:'+foreground.id)!;
-  assert.equal(retained.ids.includes(own.clientUserMessageId),false);assert.equal(retained.ids.length,300,'尚未进入原生轮次的编号仍须保留');
+  t.mock.timers.tick(10);append('human-input','agybridge-input:another-session:'+randomUUID());await f.guard.scan(foreground);assert.equal(f.guard.budget.status(f.x.id).used,0);
+  const retained=f.store.setting<{ids:string[]}>(originsKey)!;
+  assert.deepEqual(retained.ids,[future],'尚未进入原生轮次的旧编号仍须保留');
   t.mock.timers.tick(10);f.guard.budget.admit(f.x.id,'after-human',turnNativeScope(foreground,endpoint));
   await f.guard.scan(foreground);assert.equal(f.guard.budget.status(f.x.id).used,1,'裁剪后重扫旧轮次不能再补额');
 });

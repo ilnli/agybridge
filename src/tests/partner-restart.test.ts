@@ -131,9 +131,10 @@ for(const partner of [false,true])for(const mode of ['missing','partial','wrong-
   assert.equal((await f.broker.dispatch('codex.restart.target',input) as any).peer_id,f.x.id);
   let stopped=0;
   (f.codex as any).restart=async(_peer:Peer,_endpoint:Endpoint,guard:()=>void,options:any)=>{
+    options.profileReadGuard();
     if(mode!=='unverified')await options.verifyDelivery({id:'x',path:history,turns:[]});guard();stopped++;
   };
-  await assert.rejects(f.broker.dispatch('codex.restart',input),{code:'delivery_unsettled'});assert.equal(stopped,0);
+  await assert.rejects(f.broker.dispatch('codex.restart',input),{code:mode==='partial'?'history_read_unverified':'delivery_unsettled'});assert.equal(stopped,0);
   assert.deepEqual(f.store.message(stranded.id),before);assert.equal(f.codex.delivered.length,0);
 });
 

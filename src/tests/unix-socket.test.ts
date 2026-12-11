@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {codexSocketTarget,codexSocketTargetMissing,currentCodexSocketAlias,proveUnixCodexSocket,linuxSocketListener,type UnixSocketIo} from '../ipc/unix-socket.js';
+import {codexSocketTarget,codexSocketTargetMissing,currentCodexSocketAlias,proveUnixCodexSocket,linuxSocketListener,requireSocketAddressUnbound,type UnixSocketIo} from '../ipc/unix-socket.js';
 import {symlinkSync,lstatSync,writeFileSync} from 'node:fs';
+import {once} from 'node:events';
+import {createServer} from 'node:net';
 import path from 'node:path';
 import {ensureHome,removeDanglingCodexSockets,removeOwnedSocket} from '../ipc/home.js';
 import { temporary } from './support/temporary.js';
@@ -79,4 +81,19 @@ test('自有目录清理原生死链，保留任意目标链接和被替换的�
   symlinkSync(codexSocketTarget(own),own);symlinkSync('/tmp/unrelated-user-socket',foreign);writeFileSync(file,'不属于 socket 的用户文件','utf8');
   assert.deepEqual(removeDanglingCodexSockets(home),[own]);assert.throws(()=>lstatSync(own),{code:'ENOENT'});assert.equal(lstatSync(foreign).isSymbolicLink(),true);
   await assert.rejects(removeOwnedSocket(home,'unix://'+foreign),{code:'shared_backend'});await assert.rejects(removeOwnedSocket(home,'unix://'+file),{code:'socket_type_changed'});
+});
+
+test('Linux 清理只在原截止时间内复查套接字绑定，确认释放后才继续',{skip:process.platform!=='linux'},async t=>{
+  const address=path.join(temporary(t),'bind.sock'),server=createServer();
+  await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(address,resolve);});
+  const closed=once(server,'close'),release=setTimeout(()=>server.close(),150);
+  try{
+    await assert.rejects(requireSocketAddressUnbound(address,performance.now()+50),{code:'socket_address_occupied'});
+    assert.equal(lstatSync(address).isSocket(),true);
+    await requireSocketAddressUnbound(address,performance.now()+1000);
+  }finally{
+    clearTimeout(release);
+    if(server.listening)server.close();
+    await closed;
+  }
 });

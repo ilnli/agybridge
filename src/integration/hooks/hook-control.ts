@@ -194,7 +194,7 @@ export async function hook(host:Host,input:any,provided:(ack:()=>Promise<void>)=
   }
   input.agybridge_timing={identityMs,registrationMs:performance.now()-registrationStartedAt,elapsedBeforeBrokerMs:execution.elapsedMs===undefined?performance.now():execution.elapsedMs+identityMs+performance.now()-began};
   let result:any,notices:RuntimeNotice[]=[];
-  try{result=await brokerCall('hook',input,{timeout:2000,start:event==='SessionStart'});}
+  try{result=await brokerCall('hook',{...input,agybridge_rule_output_started_at:startedAt},{timeout:2000,start:event==='SessionStart'});}
   catch(error){
     if(!monitor)throw error;
     if(event==='UserPromptSubmit'&&isEmbeddedWake(input.prompt))return{continue:false};

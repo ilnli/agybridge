@@ -5,49 +5,66 @@ import path from 'node:path';
 import net from 'node:net';
 import {BridgeError} from '../../shared/errors.js';
 import { persistentSocketDirectory } from './persistent-socket-directory.js';
+import { normalizePsStart } from './posix-process.js';
 
-                                     
 export const posixSupervisorSource=                                 embeddedSource("javascript", `
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {readFileSync,writeFileSync} from 'node:fs';
-export function supervise(onTerminate,completionFile) {
+import {readFileSync,readdirSync,writeFileSync} from 'node:fs';
+const normalizePsStart=${normalizePsStart.toString()},execute=promisify(execFile);
+const env={...process.env,LC_ALL:undefined,LC_TIME:'C',TZ:'UTC'};
+const live=row=>row&&!/^[ZX]/.test(row.state);
+function linuxIdentity(pid){
+ try{
+  const text=readFileSync('/proc/'+pid+'/stat','utf8'),open=text.indexOf('('),close=text.lastIndexOf(')'),fields=text.slice(close+2).trim().split(/\\s+/);
+  if(open<0||close<open||Number(text.slice(0,open))!==pid||!/^\\d+$/.test(fields[19])||!/^\\d+$/.test(fields[2]))throw Error('无法解析进程身份');
+  return {pid,group:Number(fields[2]),startedAt:fields[19],state:fields[0],image:text.slice(open+1,close)};
+ }catch(error){if(['ENOENT','ESRCH'].includes(error.code))return;throw error;}
+}
+async function macIdentities(pids){
+ let stdout;
+ try{({stdout}=await execute('/bin/ps',['-ww','-p',pids.join(','),'-o','pid=,pgid=,stat=,lstart=,comm='],{env,encoding:'utf8',timeout:2000}));}
+ catch(error){if(error.code===1&&!error.stdout?.trim()&&!error.stderr?.trim())return[];throw error;}
+ return stdout.split('\\n').filter(line=>line.trim()).map(line=>{
+  const row=/^\\s*(\\d+)\\s+(\\d+)\\s+(\\S+)\\s+([A-Z][a-z]{2}\\s+[A-Z][a-z]{2}\\s+\\d+\\s+\\d+:\\d+:\\d+\\s+\\d{4})\\s+(.+?)\\s*$/.exec(line);
+  if(!row)throw Error('无法解析进程身份');
+  return {pid:Number(row[1]),group:Number(row[2]),state:row[3],startedAt:normalizePsStart(row[4]),image:row[5].split('/').at(-1)};
+ });
+}
+export function supervise(onTerminate,completionFile,beforeExit,beforeComplete) {
  let stopping=false,requested=false;
  const stop=(grace=2000)=>{
   if(stopping)return;stopping=true;
-                                   
-  if(!grace){process.kill(-process.pid,'SIGKILL');return;}
+  const kill=()=>{beforeExit?.();process.kill(-process.pid,'SIGKILL');};
+  if(!grace){kill();return;}
+  const deadline=performance.now()+grace;
   process.kill(-process.pid,'SIGTERM');
-  void settle(grace,true).then(rows=>{
-   if(rows.length){process.kill(-process.pid,'SIGKILL');return;}
-                                            
+  void settle(grace,true).then(async rows=>{
+   if(rows.length){kill();return;}
+   if(!completionFile)await beforeComplete?.(deadline-performance.now());
    if(completionFile)try{writeFileSync(completionFile,'',{flag:'wx',encoding:'utf8'});}catch(error){if(error.code!=='EEXIST')throw error;}
-   process.exit(0);
-  }).catch(error=>{process.stderr.write(String(error)+'\\n');process.kill(-process.pid,'SIGKILL');});
+   process.exit(process.exitCode??0);
+  }).catch(error=>{process.stderr.write(String(error)+'\\n');kill();});
  };
  const terminate=()=>{if(stopping||requested)return;requested=true;Promise.resolve().then(()=>onTerminate?.()).finally(()=>stop()).catch(error=>process.stderr.write(String(error)+'\\n'));};
  process.on('SIGTERM',terminate);process.on('SIGINT',terminate);
  const members=async()=>{
-  const env={...process.env,LC_ALL:undefined,LC_TIME:'C',TZ:'UTC'};
+  const included=row=>live(row)&&row.group===process.pid&&row.pid!==process.pid;
+  if(process.platform==='linux')return readdirSync('/proc').filter(name=>/^\\d+$/.test(name)).map(name=>linuxIdentity(Number(name))).filter(included);
   try{
-   const selection=process.platform==='darwin'?['-p',(await promisify(execFile)('/usr/bin/pgrep',['-g',String(process.pid)],{env,encoding:'utf8',timeout:2000})).stdout.trim().split(/\\s+/).join(',')]:['-s',String(process.pid)];
-   const pending=promisify(execFile)(process.platform==='darwin'?'/bin/ps':'ps',[...selection,'-o','pid=,pgid=,stat=,comm='],{env,encoding:'utf8',timeout:2000});
-   const {stdout}=await pending;
-   return stdout.split('\\n').flatMap(line=>{const row=/^\\s*(\\d+)\\s+(\\d+)\\s+(\\S+)\\s+(.+?)\\s*$/.exec(line);return row&&Number(row[2])===process.pid&&Number(row[1])!==process.pid&&Number(row[1])!==pending.child.pid&&!/^[ZX]/.test(row[3])?[{pid:Number(row[1]),image:row[4].split('/').at(-1)}]:[];});
-  }catch(error){if(error.code===1)return[];throw error;}
- };
- const present=pid=>{
-  try{if(process.platform==='linux'){const stat=readFileSync('/proc/'+pid+'/stat','utf8');return!['Z','X'].includes(stat.slice(stat.lastIndexOf(')')+2)[0]);}process.kill(pid,0);return true;}
-  catch(error){if(['ENOENT','ESRCH'].includes(error.code))return false;if(error.code==='EPERM')return true;throw error;}
+   const {stdout}=await execute('/usr/bin/pgrep',['-g',String(process.pid)],{env,encoding:'utf8',timeout:2000});
+   const pids=stdout.trim().split(/\\s+/).filter(value=>/^\\d+$/.test(value)).map(Number);
+   return pids.length?(await macIdentities(pids)).filter(included):[];
+  }catch(error){if(error.code===1&&!error.stdout?.trim()&&!error.stderr?.trim())return[];throw error;}
  };
  const settle=async(grace,draining=false)=>{
-  const deadline=Date.now()+grace;let rows=await members();
+  const deadline=performance.now()+grace;let rows=await members();
   for(;;){
-   if(stopping&&!draining)return[];if(!rows.length||Date.now()>=deadline)return rows.map(row=>row.image);
-   await new Promise(resolve=>setTimeout(resolve,Math.min(50,Math.max(0,deadline-Date.now()))));
-   rows=rows.filter(row=>present(row.pid));
-                                        
-   if(!rows.length||Date.now()>=deadline)rows=await members();
+   if(stopping&&!draining)return[];if(!rows.length||performance.now()>=deadline)return rows.map(row=>row.image);
+   await new Promise(resolve=>setTimeout(resolve,Math.min(50,Math.max(0,deadline-performance.now()))));
+   const current=new Map((process.platform==='linux'?rows.map(row=>linuxIdentity(row.pid)):(await macIdentities(rows.map(row=>row.pid)))).filter(live).map(row=>[row.pid,row]));
+   rows=rows.filter(row=>{const found=current.get(row.pid);return found?.startedAt===row.startedAt&&found.group===row.group;});
+   if(!rows.length||performance.now()>=deadline)rows=await members();
   }
  };
  return{stop,settle,completion:file=>{completionFile=file;},get stopping(){return stopping;}};

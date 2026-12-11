@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { BridgeError, describeError } from '../../shared/errors.js';
+import { BridgeError, describeError, sessionObservationPending } from '../../shared/errors.js';
 import type { ManagedIncident, ManagedRecovery } from './managed-recovery.js';
 import { evidenceUnverifiedReason, type AuthorityLoss, type SuspendReason } from '../stuck-session-text.js';
+import type { LaunchProfileAffinity } from '../../hosts/launch-profiles.js';
 
 export type CodexRecycleTrigger = 'native_thread_wedged' | 'cold_exhausted' | 'loaded_unleased' | 'loaded_unleased_expired';
 export interface CodexRecycleGeneration { runtimeId:string; endpoint:string; pid:number; procStart:string; bootId?:string }
 export interface CodexRecycleProfileRef { sourceId:string; sessionId:string; file:string; settingsKey:string; lineage?:'native_catalog'|'saved_rollout';
-  launch?:{executable:string;version:string;configHome:string;method:string;profileId?:string;commandKey?:string};
+  launch?:LaunchProfileAffinity&{executable:string;version:string;configHome:string;method:string;commandKey?:string};
 }
 export interface CodexRecycleLaunch { runtimeId:string }
 export interface CodexRecycleInput { id:string; senderId:string }
@@ -39,13 +40,15 @@ type Basis=CodexRecycleBasis;
 interface Attempt extends Basis { id:string; at:number; stopDeadline:number; ledger:CodexRecycleLedger }
 interface StopRetry { reason:string; basis?:Basis }
 type StopRequested = { phase:'stop_requested'; attempt:Attempt; signal?:'unsubmitted'|'possibly_submitted'; stopRetry?:StopRetry };
-type Stopped = { phase:'stopped'; attempt:Attempt };
+type Stopped = { phase:'stopped'; attempt:Attempt; drainUntil?:number };
 type LaunchRequested = { phase:'launch_requested'; attempt:Attempt; launch:CodexRecycleLaunch };
 type Verifying = { phase:'verifying'; attempt:Attempt; launch:CodexRecycleLaunch; fresh:CodexRecycleGeneration; resumeSubmitted:boolean };
 type Consumed = StopRequested | Stopped | LaunchRequested | Verifying;
 type Retiring = { phase:'retiring'; verification:Verifying; failure:{code:string;reason:string} };
 const deadlineReason={alive:'停止期限已过，原进程仍在运行。',dead:'停止期限已过，已确认原进程退出，替代后台尚未启动。',
   unknown:'停止期限已过，原进程的退出结果仍未确认。'};
+
+const ownedDrainMs=5000;
 export type CodexRecycleOperation = Stage & (
   | { phase:'observing'; basis?:Basis; retrySample?:string }
   | { phase:'awaiting_partner'; basis:Basis; retrySample?:string }
@@ -70,7 +73,7 @@ export interface CodexRecyclePorts {
   persistProfile(evidence:Available):void;
   inspectOld(old:CodexRecycleGeneration):Promise<'alive'|'dead'|'unknown'>;
   stop(old:CodexRecycleGeneration,deadline:number,guard:()=>void,markSignal:()=>void,force:boolean):Promise<void>;
-  retireOld(old:CodexRecycleGeneration,guard:()=>void,work:CodexRecycleWork):Promise<void>;
+  retireOld(old:CodexRecycleGeneration,guard:()=>void,work:CodexRecycleWork,drainUntil?:number):Promise<void>;
   prepareLaunch(profile:CodexRecycleProfileRef):Promise<CodexRecycleLaunch>;
   launch(intent:CodexRecycleLaunch,guard:()=>void,profile:CodexRecycleProfileRef):Promise<void>;
   inspectLaunch(intent:CodexRecycleLaunch):Promise<
@@ -146,7 +149,9 @@ export function recycleEvidenceReadFailure(source:string,error:unknown):Extract<
   return {kind:'held',code:error instanceof BridgeError?error.code:recycleEvidenceHeldCode,
     reason:(error instanceof BridgeError?describeError(error):evidenceUnverifiedReason(source,describeError(error))).slice(0,1200)};
 }
-export const isCodexRecycleTransientObservation=(code:string)=>['timeout','rpc_backpressure','disconnected','restart_profile_pending_tail','process_census_incomplete'].includes(code);
+export const isCodexRecycleTransientObservation=(code:string)=>sessionObservationPending(code)||['timeout','rpc_backpressure','disconnected','process_census_incomplete','launch_probe_unavailable'].includes(code);
+export const codexRecycleHasRequiredWork=(trigger:CodexRecycleTrigger,work:CodexRecycleWork,hasHeldInput:()=>boolean)=>
+  trigger!=='loaded_unleased'||work.activeTurnIds.length>0&&hasHeldInput();
 
 export class CodexRecycle {
   private operations=new Map<string,{id:string; work:Promise<CodexRecycleResult>}>();
@@ -291,7 +296,7 @@ export class CodexRecycle {
           }else hold(evidence.code,evidence.reason);
           return result(acceptance?'stale':'current');
         }
-        if(evidence.kind==='natural'||trigger==='loaded_unleased'&&(!evidence.work.activeTurnIds.length||!ports.ledger().held.length)){
+        if(evidence.kind==='natural'||!codexRecycleHasRequiredWork(trigger,evidence.work,()=>ports.ledger().held.length>0)){
           commit(undefined);return result(acceptance?'stale':'natural');
         }
         if(lapseIfOverdue(queued))return result(acceptance?'stale':'current');
@@ -349,7 +354,7 @@ export class CodexRecycle {
           return result(acceptance?'stale':'current');
         }
         const ledger=ports.ledger();
-        if(fresh.kind==='natural'||trigger==='loaded_unleased'&&(!fresh.work.activeTurnIds.length||!ledger.held.length)){
+        if(fresh.kind==='natural'||!codexRecycleHasRequiredWork(trigger,fresh.work,()=>ledger.held.length>0)){
           commit(undefined);return result(acceptance?'stale':'natural');
         }
         if(lapseIfOverdue(basis))return result(acceptance?'stale':'current');
@@ -416,12 +421,14 @@ export class CodexRecycle {
             commit(stopping,()=>this.recovery.recordRecycle(incident.peerId,this.now()));
           },!!attempt.acceptance&&busy(attempt.decision.work));
           guard();
+          stage=stopping;
         }
-        stage={phase:'stopped',attempt:stage.attempt};commit(stage);
+        stage={phase:'stopped',attempt:stage.attempt,
+          ...(stage.signal==='possibly_submitted'?{drainUntil:Math.min(stage.attempt.stopDeadline,this.now()+ownedDrainMs)}:{})};commit(stage);
       }
       if(stage.phase==='stopped'){
         const {attempt}=stage;
-        try{await ports.retireOld(attempt.old,guard,attempt.decision.work);guard();}
+        try{await ports.retireOld(attempt.old,guard,attempt.decision.work,stage.drainUntil);guard();}
         catch(error){fail(error,stage);return result();}
         let launch:CodexRecycleLaunch;
         try{launch=await ports.prepareLaunch(attempt.profile);guard();}

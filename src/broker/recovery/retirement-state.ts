@@ -2,7 +2,7 @@ import {managedRuntimes} from '../../hosts/managed-runtimes.js';
 import {ownedProcesses} from '../../process/owned-processes.js';
 import {ownedProcessState,type OwnedIdentity,type ProcessState} from '../../process/process-stop.js';
 
-export interface RetirementRecord {attempts:number;nextAt:number;error?:string}
+export interface RetirementRecord {attempts:number;nextAt:number;error?:string;code?:string}
 
 export async function retirementViews(home:string,pending:Record<string,RetirementRecord>,inspect:(identity:OwnedIdentity)=>Promise<ProcessState>=ownedProcessState){
   const runtimes=managedRuntimes(home),owned=ownedProcesses(home),records=new Map(Object.entries(pending));

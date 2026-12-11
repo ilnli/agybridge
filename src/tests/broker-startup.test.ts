@@ -3,12 +3,67 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { reserveBrokerStartup, startupHeldElsewhere, withBrokerStartup, assertStartupReservation, currentStartupToken, BROKER_STARTUP_LEASE_MS } from '../broker/broker-startup.js';
+import { reserveBrokerStartup, startupHeldElsewhere, startupReservationNoticeObserver, withBrokerStartup, assertStartupReservation, currentStartupToken, BROKER_STARTUP_LEASE_MS } from '../broker/broker-startup.js';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { processIdentity, liveProcess } from '../process/process.js';
 import {delay} from '../shared/time.js';
 import { temporary, temporaryDirectory } from './support/temporary.js';
+
+test('生命周期服务在预约期间同时需要令牌与来源，预约释放后允许原持锁者恢复',async t=>{
+  const home=temporary(t),owner=await processIdentity(process.pid),release=await reserveBrokerStartup(home,owner);t.after(release);
+  assert.equal(await withBrokerStartup(home,[owner],async()=>true,undefined,true),undefined);
+  assert.equal(await withBrokerStartup(home,[],async()=>true,release.token,true),undefined);
+  assert.equal(await withBrokerStartup(home,[owner],async()=>true,release.token,true),true);
+  await release();
+  assert.equal(await withBrokerStartup(home,[owner],async()=>true,release.token,true),true);
+});
+
+test('生命周期服务在预约期间同时需要令牌与来源，预约释放后允许原持锁者恢复',async t=>{
+  const home=temporary(t),owner=await processIdentity(process.pid),release=await reserveBrokerStartup(home,owner);t.after(release);
+  assert.equal(await withBrokerStartup(home,[owner],async()=>true,undefined,true),undefined);
+  assert.equal(await withBrokerStartup(home,[],async()=>true,release.token,true),undefined);
+  assert.equal(await withBrokerStartup(home,[owner],async()=>true,release.token,true),true);
+  await release();
+  assert.equal(await withBrokerStartup(home,[owner],async()=>true,release.token,true),true);
+});
+
+test('提示只观察本安装未到期的预约，从缺失到释放都不改变预约',async t=>{
+  const home=temporary(t),other=temporary(t),owner=await processIdentity(process.pid),pending=startupReservationNoticeObserver(home);
+  assert.equal(pending(),false);
+  assert.equal(existsSync(path.join(home,'run','broker-startup.db')),false);
+  const release=await reserveBrokerStartup(home,owner);t.after(release);
+  assert.equal(pending(),true);
+  assert.equal(startupReservationNoticeObserver(other)(),false);
+  await release();
+  assert.equal(pending(),false);
+  const crash=await reserveBrokerStartup(home,owner);t.after(crash);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  t.mock.timers.tick(BROKER_STARTUP_LEASE_MS+1);
+  assert.equal(pending(),false);
+  await assert.rejects(crash.assertCurrent(performance.now()+1000),{code:'broker_reservation_lost'});
+});
+
+test('连续读不到预约只暂缓一个期限，实际读到预约后才重新计算',async t=>{
+  const home=temporary(t),owner=await processIdentity(process.pid),release=await reserveBrokerStartup(home,owner);
+  t.after(release);
+  const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  const lock=new DatabaseSync(path.join(home,'run','broker-startup.db'));
+  const pending=startupReservationNoticeObserver(home);
+  let now=100;
+  t.mock.method(performance,'now',()=>now);
+  try{
+    lock.exec('BEGIN EXCLUSIVE');
+    assert.equal(pending(),true);
+    now+=BROKER_STARTUP_LEASE_MS-1;assert.equal(pending(),true);
+    now++;assert.equal(pending(),false);
+    now+=BROKER_STARTUP_LEASE_MS;assert.equal(pending(),false);
+    lock.exec('ROLLBACK');
+    assert.equal(pending(),true);
+    lock.exec('BEGIN EXCLUSIVE');
+    assert.equal(pending(),true);
+  }finally{if(lock.isTransaction)lock.exec('ROLLBACK');lock.close();}
+});
 
 test('外部预约只允许对应调用方启动，重复释放不会清除后来的预约',async t=>{
   const home=temporary(t),owner=await processIdentity(process.pid),release=await reserveBrokerStartup(home,owner);
@@ -48,6 +103,33 @@ test('已有读取事务阻塞提交时等待其释放，不泄漏原始 SQLite 
   const pending=reserveBrokerStartup(home,owner).then(value=>{finished=true;return value;});
   try{await delay(120);assert.equal(finished,false);}finally{reader.exec('ROLLBACK');}
   const release=await pending;t.after(release);await release.assertCurrent();
+});
+
+test('读取事务在等待截止后释放时，迟到的预约提交回滚且不留下令牌',async t=>{
+  const temp=temporaryDirectory(),home=temp.directory,owner=await processIdentity(process.pid),{DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+  await withBrokerStartup(home,[],async()=>true);
+  const reader=new DatabaseSync(path.join(home,'run','broker-startup.db'));
+  t.after(async()=>{reader.close();await temp.cleanup();});
+  reader.exec('BEGIN');reader.prepare('SELECT * FROM reservation').all();
+  let now=100,blocked=false,release:Awaited<ReturnType<typeof reserveBrokerStartup>>|undefined;
+  const deadline=now+1000,exec=DatabaseSync.prototype.exec;
+  t.mock.method(performance,'now',()=>now);
+  t.mock.method(DatabaseSync.prototype,'exec',function(this:InstanceType<typeof DatabaseSync>,sql:string){
+    try{return exec.call(this,sql);}
+    catch(error){
+      if(sql==='COMMIT'&&(error as {errcode?:number}).errcode===5&&!blocked){
+        blocked=true;
+        queueMicrotask(()=>{now=deadline+1;reader.exec('ROLLBACK');});
+      }
+      throw error;
+    }
+  });
+  try{
+    await assert.rejects(reserveBrokerStartup(home,owner,deadline).then(value=>{release=value;}),{code:'broker_startup_busy'});
+    assert.equal(blocked,true);
+    assert.equal(reader.prepare('SELECT token FROM reservation').get(),undefined);
+    await assert.rejects(currentStartupToken(home),{code:'broker_reservation_lost'});
+  }finally{if(reader.isTransaction)reader.exec('ROLLBACK');await release?.();}
 });
 
 test('过期记录先提交清理再绑定端点，绑定后的读取者不会阻塞只读提交',async t=>{

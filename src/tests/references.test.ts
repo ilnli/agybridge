@@ -69,7 +69,7 @@ for(const subagentSend of ['allow-verified','deny'] as const)test('Codex hook �
 test('V2 路径从原生元数据读取，同时核验根和子线程，允许宿主独立 home',t=>{
   const home=temporary(t),sessions=path.join(home,'sessions');mkdirSync(sessions);
   const file=path.join(sessions,'child.jsonl'),meta={id:'child',session_id:'root',agent_path:'/root/child'};
-  const parent=path.join(sessions,'root.jsonl');writeFileSync(parent,JSON.stringify({type:'session_meta',payload:{id:'root',session_id:'root'}}),'utf8');
+  const parent=path.join(sessions,'root.jsonl');writeFileSync(parent,JSON.stringify({type:'session_meta',payload:{id:'root',session_id:'root'}})+'\n','utf8');
   writeFileSync(file,JSON.stringify({type:'session_meta',payload:meta})+'\n'+JSON.stringify({type:'response_item',payload:'无需读取正文'}),'utf8');
   assert.equal(codexAgentPath('root','child',file,parent),'/root/child');
   assert.throws(()=>codexAgentPath('foreign','child',file,parent),code('unverified_parent'));assert.throws(()=>codexAgentPath('root','foreign',file,parent),code('unverified_parent'));

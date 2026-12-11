@@ -5,7 +5,8 @@ import { readFileSync, readlinkSync } from 'node:fs';
 import {BridgeError} from '../shared/errors.js';
 import { readWindowsHookIdentity, readWindowsProcessArguments, readWindowsProcessGenerations, readWindowsJobMembers, readWindowsAncestors } from './windows/windows-hook-identity.js';
 import { remainingTime } from '../shared/time-budget.js';
-import { parsePsProcess, PS_IDENTITY_FIELDS, psEnvironment, readPosixAncestry } from './posix/posix-process.js';
+import { normalizePsStart, parsePsProcess, PS_IDENTITY_FIELDS, psEnvironment, readLinuxProcess, readPosixAncestry, selectLinuxProcesses } from './posix/posix-process.js';
+import { readDarwinArguments } from './posix/darwin-native.js';
 export { parsePsProcess, PS_IDENTITY_FIELDS } from './posix/posix-process.js';
 
 const execute = promisify(execFile);
@@ -66,14 +67,16 @@ export async function processAncestors(pid:number,depth=1,timeout=10000):Promise
 }
 
 let ownIdentity:Promise<ProcessIdentity>|undefined;
-export async function processIdentity(pid: number): Promise<ProcessIdentity> {
+export function processIdentity(pid:number):Promise<ProcessIdentity>;
+export function processIdentity(pid:number,options:{deadline?:number}):Promise<ProcessIdentity>;
+export async function processIdentity(pid:number,options?:{deadline?:number}):Promise<ProcessIdentity> {
   const read=async()=>{
-    const result = (await processAncestors(pid))[0];
+    const result = (await processAncestors(pid,1,remainingTime(options?.deadline,10000)))[0];
     if (!result) throw new BridgeError('process_missing', '会话进程已经结束。');
     return result;
   };
 
-  if(pid!==process.pid)return read();
+  if(pid!==process.pid||options?.deadline!==undefined)return read();
   if(!ownIdentity){ownIdentity=read();void ownIdentity.catch(()=>{ownIdentity=undefined;});}
   return ownIdentity;
 }
@@ -87,28 +90,35 @@ export async function processDescendants(root:Pick<ProcessIdentity,'pid'|'starte
   let identity:ProcessIdentity;
   try{identity=await processIdentity(root.pid);if(identity.startedAt!==root.startedAt)return[];}
   catch(error){if((error as BridgeError).code!=='process_missing')throw error;if(!container?.posixGroup)return[];throw new BridgeError('launch_owner_unverified','监督进程已经退出，数字组号不能证明原代次的后代归属。');}
-  if(container?.posixGroup&&['Z','X'].includes(identity.state??''))throw new BridgeError('launch_owner_unverified','监督进程已经结束，不能继续认领进程组中的宿主。');
-  const group=container?.posixGroup?String(root.pid):(await execute(ps(),['-o','pgid=','-p',String(root.pid)],{env:psEnvironment(),timeout:3000})).stdout.trim();
-  if(!/^\d+$/.test(group))throw new BridgeError('process_identity_unknown','启动进程组无法核验。');
+  const unavailable=()=>new BridgeError('launch_owner_unverified','监督进程或原启动进程组无法核验，不能继续认领后代。');
+  if(container?.posixGroup&&['Z','X'].includes(identity.state??''))throw unavailable();
   let rows:ProcessIdentity[];
-  try{
-    if(process.platform==='linux'){
-      const selection=container?.posixGroup?['-s',group]:['-p',(await execute('pgrep',['-g',group],{env:psEnvironment(),timeout:3000})).stdout.trim().split(/\s+/).join(',')];
-      const {stdout}=await execute(ps(),['-ww',...selection,'-o','pgid=,'+PS_IDENTITY_FIELDS],{env:psEnvironment(),timeout:3000});
-      rows=stdout.split('\n').flatMap(line=>{const match=/^\s*(\d+)\s+(.+)$/.exec(line);const value=match&&match[1]===group?parsePsProcess(match[2]!):undefined;return value?[value]:[];});
-      rows=(await Promise.all(rows.map(async value=>{try{return[await processIdentity(value.pid)];}catch(error){if((error as BridgeError).code==='process_missing')return[];throw error;}}))).flat();
-    }else{
-      const members=(await execute('/usr/bin/pgrep',['-g',group],{env:psEnvironment(),timeout:3000})).stdout.trim().split(/\s+/).join(',');
-      const {stdout}=await execute(ps(),['-ww','-p',members,'-o',PS_IDENTITY_FIELDS],{env:psEnvironment(),timeout:3000});
-      rows=stdout.split('\n').flatMap(line=>{const value=parsePsProcess(line);return value?[value]:[];});
-    }
-  }catch(error){if((error as {code?:number}).code===1)return[];throw error;}
+  if(process.platform==='linux'){
+    const before=readLinuxProcess(root.pid,false);
+    if(!before||before.startedAt!==root.startedAt||!before.group||container?.posixGroup&&(before.group!==root.pid||before.session!==root.pid))throw unavailable();
+    rows=await selectLinuxProcesses(row=>row.group===before.group&&row.session===before.session,performance.now()+3000);
+    const after=readLinuxProcess(root.pid,false);
+    if(!after||after.startedAt!==root.startedAt||after.group!==before.group||after.session!==before.session||['Z','X'].includes(after.state??''))throw unavailable();
+  }else{
+    const group=container?.posixGroup?String(root.pid):(await execute(ps(),['-o','pgid=','-p',String(root.pid)],{env:psEnvironment(),timeout:3000})).stdout.trim();
+    if(!/^\d+$/.test(group))throw unavailable();
+    try{
+      const members=new Set((await execute('/usr/bin/pgrep',['-g',group],{env:psEnvironment(),timeout:3000})).stdout.trim().split(/\s+/).filter(Boolean));
+      members.add(String(root.pid));
+      const {stdout}=await execute(ps(),['-ww','-p',[...members].join(','),'-o','pgid=,'+PS_IDENTITY_FIELDS],{env:psEnvironment(),timeout:3000});
+      rows=stdout.split('\n').flatMap(line=>{const match=/^\s*(\d+)\s+(.+)$/.exec(line),value=match?.[1]===group?parsePsProcess(match[2]!):undefined;return value&&!['Z','X'].includes(value.state??'')?[value]:[];});
+    }catch(error){if((error as {code?:number}).code===1)return[];throw error;}
+    if(!rows.some(value=>value.pid===root.pid&&value.startedAt===identity.startedAt))throw unavailable();
+  }
 
-
-  const refresh=async(values:ProcessIdentity[])=>process.platform!=='darwin'?values:(await Promise.all(values.map(async value=>{if(value.image)return[value];try{return[await processIdentity(value.pid)];}catch(error){if((error as BridgeError).code==='process_missing')return[];throw error;}}))).flat();
+  const refresh=async(values:ProcessIdentity[])=>process.platform!=='darwin'?values:(await Promise.all(values.map(async value=>{
+    if(value.image)return[value];
+    try{const current=await processIdentity(value.pid);return current.startedAt===value.startedAt&&current.parentPid===value.parentPid?[current]:[];}
+    catch(error){if((error as BridgeError).code==='process_missing')return[];throw error;}
+  }))).flat();
   if(container?.posixGroup)return refresh(rows.filter(value=>value.pid!==root.pid));
   const found=new Map<number,ProcessIdentity>([[root.pid,identity]]);let added:boolean;
-  do{added=false;for(const row of rows){if(found.has(row.pid)||!found.has(row.parentPid))continue;const parent=found.get(row.parentPid)!;if(process.platform==='linux'&&BigInt(row.startedAt)<BigInt(parent.startedAt))continue;found.set(row.pid,row);added=true;}}while(added);
+  do{added=false;for(const row of rows){if(found.has(row.pid)||!found.has(row.parentPid))continue;const parent=found.get(row.parentPid)!;if(process.platform==='linux'?BigInt(row.startedAt)<BigInt(parent.startedAt):Date.parse(row.startedAt+' UTC')<Date.parse(parent.startedAt+' UTC'))continue;found.set(row.pid,row);added=true;}}while(added);
   return refresh([...found.values()].filter(value=>value.pid!==root.pid));
 }
 
@@ -209,8 +219,9 @@ const probeBatches=new Map<number,ProbeRequest[]>();
 const probeDiagnostics:{batches:number;requests:number;nativeQueries:number;nativeDurationMs:number;last?:{at:number;durationMs:number;pidCount:number;outcome:'ok'|'timeout'|'failed';code?:string}}={batches:0,requests:0,nativeQueries:0,nativeDurationMs:0};
 export const processProbeStatus=()=>({...probeDiagnostics,...(probeDiagnostics.last?{last:{...probeDiagnostics.last}}:{})});
 
-export function probeProcesses(records:{pid:number;procStart:string}[],timeout=1500):Promise<ProbeState[]>{
+export function probeProcesses(records:{pid:number;procStart:string}[],timeout=1500,deadline?:number):Promise<ProbeState[]>{
   if(!records.length)return Promise.resolve([]);probeDiagnostics.requests++;
+  if(deadline!==undefined)return probeProcessesNow(records,timeout,deadline);
   return new Promise((resolve,reject)=>{
     const pending=probeBatches.get(timeout);if(pending){pending.push({records,resolve,reject});return;}
     const batch:ProbeRequest[]=[{records,resolve,reject}];probeBatches.set(timeout,batch);
@@ -221,7 +232,7 @@ export function probeProcesses(records:{pid:number;procStart:string}[],timeout=1
   });
 }
 
-async function probeProcessesNow(records:{pid:number;procStart:string}[],timeout:number):Promise<ProbeState[]>{
+async function probeProcessesNow(records:{pid:number;procStart:string}[],timeout:number,deadline?:number):Promise<ProbeState[]>{
   if(!records.length)return[];
   const identities=new Map<number,{generation:string;ticks?:string}>(),missing=new Set<number>();
   const valid=(pid:number)=>Number.isSafeInteger(pid)&&pid>0;
@@ -229,7 +240,7 @@ async function probeProcessesNow(records:{pid:number;procStart:string}[],timeout
   if(process.platform==='win32'&&pids.length){
     const began=performance.now();
     try{
-      for(const row of await readWindowsProcessGenerations(pids,timeout))if(row.missing)missing.add(row.pid);else if(row.generation)identities.set(row.pid,{generation:row.generation,...(row.ticks?{ticks:row.ticks}:{})});
+      for(const row of await readWindowsProcessGenerations(pids,remainingTime(deadline,timeout)))if(row.missing)missing.add(row.pid);else if(row.generation)identities.set(row.pid,{generation:row.generation,...(row.ticks?{ticks:row.ticks}:{})});
       probeDiagnostics.last={at:Date.now(),durationMs:performance.now()-began,pidCount:pids.length,outcome:'ok'};
     }catch(error){
       const detail=error as {killed?:boolean;code?:string};probeDiagnostics.last={at:Date.now(),durationMs:performance.now()-began,pidCount:pids.length,outcome:detail.killed||detail.code==='ETIMEDOUT'||detail.code==='timeout'?'timeout':'failed',...(typeof detail.code==='string'?{code:detail.code}:{})};
@@ -240,7 +251,7 @@ async function probeProcessesNow(records:{pid:number;procStart:string}[],timeout
     }
   }else{
     await Promise.all(pids.map(async pid=>{
-      try{const identity=await processIdentity(pid);if(['Z','X'].includes(identity.state??''))missing.add(pid);else identities.set(pid,{generation:identity.startedAt});}
+      try{const identity=await processIdentity(pid,{deadline});if(['Z','X'].includes(identity.state??''))missing.add(pid);else identities.set(pid,{generation:identity.startedAt});}
       catch(error){if((error as BridgeError).code==='process_missing')missing.add(pid);}
     }));
   }
@@ -267,30 +278,39 @@ export function windowsArguments(line:string):string[]{
   }
   if(started)args.push(value);return args;
 }
-const codexValueFlags=new Set(['-c','--config','--profile','-p','--enable','--disable','-C','--cd','--model','-m','--sandbox','-s','--ask-for-approval','-a','--remote','--remote-auth-token-env','--add-dir','--image','-i','--local-provider','--env']);
+const codexOptionsWithValues=new Set(['-c','--config','--profile','-p','--enable','--disable','-C','--cd','--model','-m','--sandbox','-s','--ask-for-approval','-a','--remote','--remote-auth-token-env','--add-dir','--image','-i','--local-provider','--env']);
+function codexCommandIndex(args:string[]):number{
+  for(let i=1;i<args.length;i++){
+    const arg=args[i]!;if(arg==='--')break;
+    if(!arg.startsWith('-'))return i;
+    if(codexOptionsWithValues.has(arg))i++;
+  }
+  return -1;
+}
 export function codexAppServerArguments(args:string[]):boolean{
-  for(let i=1;i<args.length;i++){const arg=args[i]!;if(arg==='--')return false;if(arg.startsWith('-')){if(codexValueFlags.has(arg))i++;continue;}return arg==='app-server';}return false;
+  return args[codexCommandIndex(args)]==='app-server';
 }
 export function codexDedicatedEndpointArguments(args:string[],endpoint:string):boolean{
   return codexAppServerArguments(args)&&args.some((arg,index)=>arg==='--listen'&&args[index+1]===endpoint||arg==='--listen='+endpoint);
 }
-export function codexStartupArguments(args:string[]):{appServer:boolean;resumeSessionId?:string}{
-  const appServer=codexAppServerArguments(args);
-  if(appServer||args.includes('--fork'))return{appServer};
-  for(let i=1;i<args.length;i++){
-    const value=args[i]!;if(value==='--')break;if(value.startsWith('-')){if(codexValueFlags.has(value))i++;continue;}
-    if(value!=='resume')break;
-    for(let j=i+1;j<args.length;j++){
-      const next=args[j]!;
-      if(next==='--'||next==='--last')return{appServer};
-      if(next.startsWith('-')){if(codexValueFlags.has(next))j++;continue;}
-      return{appServer,...(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(next)?{resumeSessionId:next}:{})};
-    }
-    return{appServer};
+export function codexStartupArguments(args:string[]):{appServer:boolean;appServerListener?:string;resumeSessionId?:string}{
+  const commandIndex=codexCommandIndex(args),appServer=args[commandIndex]==='app-server';
+  if(appServer){
+    const options=args.slice(commandIndex+1),delimiter=options.indexOf('--');
+    const listeners=options.slice(0,delimiter===-1?options.length:delimiter)
+      .flatMap((arg,index,values)=>arg==='--listen'?[values[index+1]]:arg.startsWith('--listen=')?[arg.slice('--listen='.length)]:[]);
+    return{appServer,...(listeners.length===1&&listeners[0]?{appServerListener:listeners[0]}:{})};
+  }
+  if(args[commandIndex]!=='resume'||args.includes('--fork'))return{appServer};
+  for(let j=commandIndex+1;j<args.length;j++){
+    const next=args[j]!;
+    if(next==='--'||next==='--last')return{appServer};
+    if(next.startsWith('-')){if(codexOptionsWithValues.has(next))j++;continue;}
+    return{appServer,...(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(next)?{resumeSessionId:next}:{})};
   }
   return{appServer};
 }
-export async function codexProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false): Promise<{ pid: number; procStart: string; appServer:boolean;managedDaemon:boolean;resumeSessionId?:string }> {
+export async function codexProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false): Promise<ReturnType<typeof codexStartupArguments>&{pid:number;procStart:string;managedDaemon:boolean}> {
   const deadline=performance.now()+timeout;
   if(process.platform==='win32'){
     const found=await windowsRead(originPid,undefined,'codex',remainingTime(deadline,timeout),skipOrigin);
@@ -314,7 +334,7 @@ export async function windowsAncestry(pid:number,depth:number,timeout:number,rea
     ancestryDiagnostics.unknown++;ancestryDiagnostics.last={source:'native',reason:(error as BridgeError).code??'failed',durationMs:performance.now()-began};throw error;
   }
 }
-export async function codexArguments(found:ProcessIdentity,timeout=10000):Promise<string[]>{
+export async function processArguments(found:ProcessIdentity,timeout=10000):Promise<string[]>{
   const deadline=performance.now()+timeout;
   let args:string[];
   if(process.platform==='win32'){
@@ -323,28 +343,20 @@ export async function codexArguments(found:ProcessIdentity,timeout=10000):Promis
     args=readFileSync('/proc/'+found.pid+'/cmdline','utf8').split('\0');
     if(args.at(-1)==='')args.pop();
   }
-  else return readPsArguments(found,remainingTime(deadline,2000));
-  if(!args.length||process.platform!=='win32'&&(await processAncestors(found.pid,1,remainingTime(deadline,2000)))[0]?.startedAt!==found.startedAt)throw new BridgeError('process_identity_unknown','原生 Codex 身份在读取期间改变。');
+  else return readDarwinProcessArguments(found,deadline);
+  if(!args.length||process.platform!=='win32'&&(await processAncestors(found.pid,1,remainingTime(deadline,2000)))[0]?.startedAt!==found.startedAt)throw new BridgeError('process_identity_unknown','原生进程身份在读取期间改变。');
   return args;
 }
-export async function readPsArguments(found:ProcessIdentity,timeout=2000,run:(command:string,args:string[],options:{timeout:number;env:NodeJS.ProcessEnv;maxBuffer:number})=>Promise<{stdout:string}>=execute):Promise<string[]>{
-  let stdout:string;
-  try{({stdout}=await run(ps(),['-ww','-p',String(found.pid),'-o','lstart=,args='],{timeout,env:psEnvironment(),maxBuffer:16*1024*1024}));}
-  catch(error){
-    const failure=error as {code?:unknown;stdout?:unknown;stderr?:unknown;killed?:boolean;signal?:unknown};
-
-    if(failure.code===1&&failure.stdout===''&&failure.stderr===''&&!failure.killed&&!failure.signal)throw new BridgeError('process_missing','会话进程已经结束。');
-    throw error;
-  }
-  return parsePsArguments(stdout,found);
-}
-export function parsePsArguments(stdout:string,found:Pick<ProcessIdentity,'startedAt'|'image'>):string[]{
-  const match=/^\s*([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+([\s\S]+?)\s*$/.exec(stdout);
-  if(!match||match[1]!.replace(/\s+/g,' ')!==found.startedAt.replace(/\s+/g,' '))throw new BridgeError('process_identity_unknown','原生 Codex 身份在读取参数时改变。');
-  const command=match[2]!,image=found.image;
-
-  if(image&&command.startsWith(image)&&(command.length===image.length||/\s/.test(command[image.length]!)))return[image,...windowsArguments(command.slice(image.length))];
-  return windowsArguments(command);
+export const codexArguments=processArguments;
+export async function readDarwinProcessArguments(found:ProcessIdentity,deadline:number,read=readDarwinArguments,identities=processAncestors):Promise<string[]>{
+  let args:string[]|undefined,failure:unknown;
+  try{args=await read(found.pid,remainingTime(deadline,2000));}catch(error){failure=error;}
+  const [current]=await identities(found.pid,1,remainingTime(deadline,2000));
+  if(!current||['Z','X'].includes(current.state??''))throw new BridgeError('process_missing','会话进程已经结束。');
+  if(normalizePsStart(current.startedAt)!==normalizePsStart(found.startedAt)||found.image&&current.image&&found.image!==current.image)
+    throw new BridgeError('process_identity_unknown','macOS 进程代次或映像在读取参数时改变。');
+  if(!args)throw failure;
+  return args;
 }
 export async function codexIsAppServer(found:ProcessIdentity):Promise<boolean>{return codexAppServerArguments(await codexArguments(found));}
 export async function codexIsManagedDaemon(found:ProcessIdentity):Promise<boolean>{const args=await codexArguments(found);return codexAppServerArguments(args)&&args.includes('--managed-daemon');}

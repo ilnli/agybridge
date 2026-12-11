@@ -1,10 +1,10 @@
 import { brokerCall } from '../../ipc/ipc.js';
-import {delay} from '../../shared/time.js';
+import {delay,displayTimestamp} from '../../shared/time.js';
 import {describeError} from '../../shared/errors.js';
 import {type DeliveryState,type Message,type Peer} from '../../types.js';
 import type { PartnerQuestion } from './questions.js';
 import {completionGuardText} from '../../broker/turn-end-text.js';
-import {configHomeKey,configHookTrustMessage,hookRefreshMessage,hookRefreshUnavailableMessage,hookRefreshUnavailableReason,hookRefreshWorkBlocker,mcpCleanupMessage,isStaleUserWindows,staleUserWindowsMessage,userWindowReloadText,type HookRefreshState} from '../../hosts/codex/codex-hook-text.js';
+import {configHomeKey,configHookTrustMessage,hookRefreshIssueMessage,hookRefreshUnavailableMessage,hookRefreshUnavailableReason,isStaleUserWindows,mcpCleanupMessage,staleUserWindowsMessage,userWindowReloadText} from '../../hosts/codex/codex-hook-text.js';
 
 function hookNotices(issues:any[]|undefined,name:(peerId:string)=>string|undefined):string[]{
   const seen=new Set<string>(),lines:string[]=[];
@@ -27,7 +27,7 @@ function hookNotices(issues:any[]|undefined,name:(peerId:string)=>string|undefin
     }else if(issue?.code==='hooks_refresh_pending'&&issue.peerId){
       if(seen.has('refresh:'+issue.peerId))continue;seen.add('refresh:'+issue.peerId);
       const label=name(issue.peerId);
-      lines.push((label?`后台 Codex「${label}」：`:'')+hookRefreshMessage((issue.state??'waiting_idle') as HookRefreshState,issue.retry_command??issue.exit_command??'',true,issue.blocker,issue.error,hookRefreshWorkBlocker(issue.work_blocker)));
+      lines.push((label?`后台 Codex「${label}」：`:'')+hookRefreshIssueMessage(issue,true));
     }
   }
   return lines.map(terminalText);
@@ -39,10 +39,10 @@ export const terminalText=(value:string)=>value.replace(/[\u0000-\u0008\u000b-\u
 
 export function formatMessage(message:Message,peers:Peer[]):string{
   const name=(id:string)=>terminalText(peers.find(p=>p.id===id)?.name??id);
-  return `[${new Date(message.createdAt).toISOString()}] ${name(message.from)} → ${name(message.to)} · ${DELIVERY_LABELS[message.state]}\n消息 ${message.id}${message.inReplyTo?' · 回复 '+message.inReplyTo:''}${message.via?' · 经 '+terminalText(message.via):''}\n${terminalText(message.body)}\n${message.evidence?'证据：'+terminalText(message.evidence)+'\n':''}${message.error?'待处理：'+terminalText(message.error)+'\n':''}`;
+  return `[${displayTimestamp(message.createdAt)}] ${name(message.from)} → ${name(message.to)} · ${DELIVERY_LABELS[message.state]}\n消息 ${message.id}${message.inReplyTo?' · 回复 '+message.inReplyTo:''}${message.via?' · 经 '+terminalText(message.via):''}\n${terminalText(message.body)}\n${message.evidence?'证据：'+terminalText(message.evidence)+'\n':''}${message.error?'待处理：'+terminalText(message.error)+'\n':''}`;
 }
 export function formatQuestion(q:PartnerQuestion):string{
-  return terminalText(`问题 ${q.id} · ${q.status}${q.status==='pending'?' · 等待搭档':''}\n截止 ${new Date(q.expiresAt).toISOString()}\n${q.items.map(item=>`${item.id} ${item.header}：${item.question}${item.multiSelect?'（多选）':''}\n${(item.options??[]).map(option=>`- ${option.label}：${option.description}${option.preview?'\n'+option.preview:''}`).join('\n')}`).join('\n')}\n${q.status==='timed_out'?'搭档未答复。可自行决定改问用户或重新提问。\n':''}${q.answers?'答案：'+JSON.stringify(q.answers)+'\n来源：'+JSON.stringify(q.source)+'\n理由：'+q.rationale+'\n':''}`);
+  return terminalText(`问题 ${q.id} · ${q.status}${q.status==='pending'?' · 等待搭档':''}\n截止 ${displayTimestamp(q.expiresAt)}\n${q.items.map(item=>`${item.id} ${item.header}：${item.question}${item.multiSelect?'（多选）':''}\n${(item.options??[]).map(option=>`- ${option.label}：${option.description}${option.preview?'\n'+option.preview:''}`).join('\n')}`).join('\n')}\n${q.status==='timed_out'?'搭档未答复。可自行决定改问用户或重新提问。\n':''}${q.answers?'答案：'+JSON.stringify(q.answers)+'\n来源：'+JSON.stringify(q.source)+'\n理由：'+q.rationale+'\n':''}`);
 }
 
 const lossReason=(reason:string)=>({broker_shutdown:'后台服务被关停',identity_mismatch:'会话身份与记录不符',window_exit:'对方窗口已退出',external_release:'后台进程被回收',session_deleted:'原搭档的会话记录已被删除'} as Record<string,string>)[reason]??'原因未知';
@@ -94,7 +94,7 @@ function profileNotice(member:any):string[]{
   return[view.delivery_held?`${who}换成${wanted}的结果不明，或者实际设置和指定的不一致：${reason}。新消息先不发给它；放弃这次修改：agybridge partner-profile ${member.host} --reset`:`${who}没能换成${wanted}：${reason}。它继续用原来的设置。`];
 }
 
-const UNRETRYABLE_LAUNCH=new Set(['claude_release_unresolved']);
+const UNRETRYABLE_LAUNCH=new Set(['agy_release_unresolved']);
 
 function permissionChangeNotice(member:any):string[]{
   const change=member?.permission_change,text=change?.status_text;
@@ -102,13 +102,18 @@ function permissionChangeNotice(member:any):string[]{
   if(change.state==='restoring'&&member?.hosting?.held_unsent&&member.hosting.delivery_hold?.code==='permission_restore_unverified')return[];
   return[text];
 }
-export function formatStatus(status:any):string{
+export function formatStatus(status:any,options:{showTarget?:boolean}={}):string{
   const labels:Record<string,string>={ready:'就绪',busy:'工作中',needsHuman:'等待用户',offline:'离线',unknown:'未知',paused:'已暂停',starting:'启动中'};
   const health=(p:any)=>providerStatusText(p.health)?` · ${providerStatusText(p.health)}`:p.health?.state==='networkRetrying'?` · 网络重连中${p.health.retry?.attempt!==undefined?`，第 ${p.health.retry.attempt}/${p.health.retry.max} 次`:''}，从 ${new Date(p.health.retry.since).toLocaleString('zh-CN',{hour12:false})} 开始`:p.health?.state==='silent'?(p.health.progressEvidence===false?' · 进度暂时无法观测（读不到最新一步，不代表卡住）':` · 已 ${Math.floor((Date.now()-p.health.lastProgressAt)/60000)} 分钟未见进展，原因未知`):p.health?.state==='waitingTool'?' · 正在等待工具或命令执行完成':p.health?.state==='failed'?` · 这一轮执行失败：${p.health.error??'原因未知'}`:'';
   const recoveryExhausted=(p:any)=>p.recovery?.state==='exhausted';
+  const retryableLaunch=(p:any)=>Boolean(p.launchFailure&&!recoveryExhausted(p)&&!UNRETRYABLE_LAUNCH.has(p.launchFailure.code));
+  const inForeground=(p:any)=>Boolean(p.in_foreground);
+  const canShowOpen=(p:any)=>!status.paused&&p.enabled!==false&&p.host_enabled!==false&&!recoveryExhausted(p)&&!retryableLaunch(p)&&!inForeground(p);
+  const openCommand=(p:any)=>options.showTarget&&canShowOpen(p)&&p.owner==='nxbridge'&&(p.host==='codex'||p.host==='agy')&&p.id
+    ?` · 转前台：agybridge open ${p.host} --member ${p.id}${p.host==='agy'&&p.state==='busy'?' --interrupt':''}`:'';
   const historyRecovery=(p:any)=>{const r=p?.hosting?.history_recovery;return Number.isSafeInteger(r?.fragments)&&r.fragments>0
     ?[`后台 ${p.host==='agy'?'AGY':'Codex'} 的会话记录里${r.fragments>1?`有 ${r.fragments} 段`:'有一段'}是以前意外中断（比如机器重启或进程被结束）时没写完的内容，恢复时和 Codex 自己一样跳过了；会话按最后一份完整的记录接着跑，当时还没保存好的进度可能已经丢了。`]:[];};
-  const line=(title:string,p:any)=>`${title}：${p.name} · ${labels[p.state]??p.state}${p.launchFailure&&!recoveryExhausted(p)?(UNRETRYABLE_LAUNCH.has(p.launchFailure.code)?' · 没法自动恢复：'+p.launchFailure.message+'；消息已保留':' · 启动失败：'+p.launchFailure.message+'；消息已保留。修复后重试：agybridge open '+p.host+' --member '+p.id):''}${p.context?.transitioning?' · 正在切换对话，消息等新对话开始后送达':''}${p.model?' · '+p.model:''}${p.effort!==undefined?' / '+p.effort:''}${p.serviceTier!==undefined?' / 服务档位 '+(p.serviceTier??'未指定'):''}${profileSourceText(p)}${health(p)}`;
+  const line=(title:string,p:any)=>`${title}：${p.name} · ${labels[p.state]??p.state}${options.showTarget&&p.id?' · ID '+p.id:''}${p.launchFailure&&!recoveryExhausted(p)?(UNRETRYABLE_LAUNCH.has(p.launchFailure.code)?' · 没法自动恢复：'+p.launchFailure.message+'；消息已保留':' · 启动失败：'+p.launchFailure.message+'；消息已保留。修复后重试：agybridge open '+p.host+' --member '+p.id):''}${p.context?.transitioning?' · 正在切换对话，消息等新对话开始后送达':''}${p.model?' · '+p.model:''}${p.effort!==undefined?' / '+p.effort:''}${p.serviceTier!==undefined?' / 服务档位 '+(p.serviceTier??'未指定'):''}${profileSourceText(p)}${health(p)}${openCommand(p)}`;
   const summary=!status.paired?(status.pair_lost?'原配对 '+status.pair_lost.pair_id+' 被意外解除；原搭档「'+status.pair_lost.partner_name+'」。原因：'+lossReason(status.pair_lost.reason)+(status.pair_lost.actor?'（'+status.pair_lost.actor+'）':'')+'。\n'+lossRestore(status.pair_lost)+'\n不再需要时清除提示：agybridge unpair --member '+status.self.id:'待配对。首次发信按需配对。'):[
     `${status.paused?'配对已暂停（agybridge resume'+(status.self?.id?' --member '+status.self.id:'')+' 恢复）':'已配对'}`,
     line('本窗口',status.self),line('搭档',status.partner),
@@ -147,7 +152,7 @@ export function formatGlobalStatus(status:any):string{
   const pairs=status.pairs??(status.pair?[status.pair]:[]);
   const sections=pairs.map((pair:any,index:number)=>{
     const agy=status.peers.find((p:Peer)=>p.id===pair.agy),codex=status.peers.find((p:Peer)=>p.id===pair.codex);
-    return `配对 ${index+1} · ${terminalText(agy.cwd)}\n`+formatStatus({paired:true,paused:pair.paused,self:agy,partner:codex,pending:status.messages.filter((m:Message)=>m.pairId===pair.id&&['accepted','sending','runtimeQueued','held','unknown'].includes(m.state)).length,questions:status.questions.filter((q:PartnerQuestion)=>q.pairId===pair.id&&['pending','awaiting_user','needs_user'].includes(q.status))});
+    return `配对 ${index+1} · ${terminalText(agy.cwd)}\n`+formatStatus({paired:true,paused:pair.paused,self:agy,partner:codex,pending:status.messages.filter((m:Message)=>m.pairId===pair.id&&['accepted','sending','runtimeQueued','held','unknown'].includes(m.state)).length,questions:status.questions.filter((q:PartnerQuestion)=>q.pairId===pair.id&&['pending','awaiting_user','needs_user'].includes(q.status))},{showTarget:true});
   });
   sections.push(...(status.capabilities?.identityIssues??[]).map((issue:{message:string})=>terminalText('Codex 客户端身份：'+issue.message)));
   sections.push(...(status.capabilities?.startupRoutes??[]).map((route:{memberId:string;reason:string})=>
@@ -158,6 +163,8 @@ export function formatGlobalStatus(status:any):string{
   sections.push(...(status.capabilities?.profile_warnings??[]).map((warning:string)=>terminalText('搭档默认设置：'+warning)));
   sections.push(...hookNotices(status.capabilities?.integrationIssues,id=>status.peers.find((peer:Peer)=>peer.id===id)?.name));
   sections.push(...retirementNotices(status));
+  sections.push(...(status.capabilities?.runtime_duplicates??[]).map((value:{member_id:string;retained_runtime_id:string|null;others:{retirement_hold?:string}[]})=>
+    terminalText(`托管 Codex「${status.peers.find((peer:Peer)=>peer.id===value.member_id)?.name??value.member_id}」有 ${value.others.length} 个待核验的运行时代次。${value.retained_runtime_id?'账本已指明原端点。':''}${value.others.some(other=>other.retirement_hold==='runtime_duplicate_endpoint_unverified')?'部分代次的监听归属尚无法核验，已保留后台。':''}运行 agybridge repair --member ${value.member_id} 查看。`)));
   const members=new Set(pairs.flatMap((pair:any)=>[pair.agy,pair.codex])),unpaired=status.peers.filter((p:Peer)=>!members.has(p.id)&&p.sessionId&&['root','fork'].includes(p.kind));
   return sections.join('\n\n')+(sections.length?'\n':'暂无配对。\n')+`未配对主窗口：${unpaired.length}；选择窗口：agybridge pair；完整记录：agybridge status --json\n`+(status.capabilities?.resources?.summary?status.capabilities.resources.summary+'\n':'')+(status.codexRegistration?.issues??[]).map((issue:{message:string})=>terminalText(issue.message)+'\n').join('');
 }

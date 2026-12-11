@@ -1,6 +1,6 @@
-import {createReadStream,existsSync,statSync} from 'node:fs';
+import {statSync} from 'node:fs';
+import {open} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
-import {createInterface} from 'node:readline';
 import {win32} from 'node:path';
 import type {RpcClient} from '../../ipc/rpc.js';
 import {BridgeError,describeError} from '../../shared/errors.js';
@@ -11,6 +11,8 @@ import {catalogCodexThreads,codexEvidenceTimeout,codexTurnSummaryPage,readCodexT
 import {codexParent,codexSubagent} from './codex-lineage.js';
 import {timeCodexRestart} from './codex-restart-timing.js';
 import {codexThreadIdle,codexThreadState} from './codex-thread-state.js';
+import {currentRollout,observeRolloutHeader,parseCodexRolloutRecord,rolloutReads,RolloutFrames,scanRollout} from './codex-rollout.js';
+import {settleFileRead} from '../../shared/file-observation.js';
 
 export type CodexChildWorkMethod='thread/queue/list'|'thread/backgroundTerminals/list';
 export interface CodexChildWorkPage {data:unknown[];nextCursor?:string|null}
@@ -93,14 +95,18 @@ interface RuntimeScopeOptions {
   probe?:(id:string,thread:CodexThread)=>Promise<void>;
   observed?:(ids:ReadonlySet<string>)=>void;
   readinessDeadline?:number;
+  deliveryChildren?:readonly string[];
 }
 
 
-export async function assertCodexRuntimeScope(rpc:RpcClient,id:string,options:RuntimeScopeOptions={}):Promise<void>{
+/** Verifies loaded and delivery child threads under a Codex root runtime are idle and durably recorded. */
+export async function assertCodexRuntimeScope(rpc:RpcClient,id:string,options:RuntimeScopeOptions={}):Promise<CodexThread[]>{
   const deadline=options.readinessDeadline,loaded=await loadedCodexThreads(rpc,deadline);if(!loaded.delete(id))confirmCodexThreadAbsent(rpc,id);
   options.observed?.(loaded);
+
+  const deliveryChildren=new Set(options.deliveryChildren),targets=new Set([...loaded,...deliveryChildren]),verifiedChildren:CodexThread[]=[];
   const catalog={ancestorThreadId:id,deadline};
-  const threads=await timeCodexRestart('native_thread_catalog',()=>catalogCodexThreads(rpc,loaded,catalog));
+  const threads=await timeCodexRestart('native_thread_catalog',()=>catalogCodexThreads(rpc,targets,catalog));
   const incomplete=()=>new BridgeError('restart_verification_failed','没能确认 Codex 子任务的身份或状态，未执行重启。');
   const read=async(threadId:string)=>{
     let thread=threads.get(threadId);
@@ -111,7 +117,7 @@ export async function assertCodexRuntimeScope(rpc:RpcClient,id:string,options:Ru
     }
     return thread;
   };
-  for(const threadId of loaded){
+  for(const threadId of targets){
     let metadata:CodexThread|undefined;
     try{
       metadata=await read(threadId);
@@ -124,10 +130,13 @@ export async function assertCodexRuntimeScope(rpc:RpcClient,id:string,options:Ru
       }
       if(!verified)throw incomplete();
       assertCodexWorkIdle(metadata,true,true);
-      if(options.inspectOnly)continue;
-      if(!options.probe){
-        if(!await codexThreadLoaded(rpc,threadId,deadline))continue;
-        throw new BridgeError('subagent_active','Codex 子代理尚未卸载，暂不能核验其后台工作已结束；稍后再试。');
+      const delivery=deliveryChildren.has(threadId);
+      let present=loaded.has(threadId);
+      if(options.inspectOnly&&!delivery)continue;
+      if(present&&!options.probe){
+        if(await codexThreadLoaded(rpc,threadId,deadline))throw new BridgeError('subagent_active','Codex 子代理尚未卸载，暂不能核验其后台工作已结束；稍后再试。');
+        if(!delivery)continue;
+        present=false;
       }
       let latest:NonNullable<CodexThread['turns']>[number]|undefined;
       if(!metadata.ephemeral){
@@ -136,10 +145,15 @@ export async function assertCodexRuntimeScope(rpc:RpcClient,id:string,options:Ru
         latest=page.data[0];
         if(latest?.status==='inProgress')throw new CodexNativeWorkError('subagent_active','Codex 子代理的轮次尚未结束，未执行重启。',{...scopeFor(threadId,metadata),kind:'active'});
       }
-      await options.probe(threadId,metadata);
-      if(latest)await timeCodexRestart('terminal_proof_child',()=>durable({...metadata!,turns:[latest!]},deadline));
+      if(present)await options.probe!(threadId,metadata);
+      const snapshot={...metadata,turns:latest?[latest]:[]};
+      if(latest||delivery)await timeCodexRestart('terminal_proof_child',()=>durable(snapshot,deadline));
+      if(delivery&&!present&&await codexThreadLoaded(rpc,threadId,deadline))
+        throw new CodexNativeWorkError('subagent_active','子代理在投递核验期间重新加载，未执行重启。',{...scopeFor(threadId,metadata),kind:'active'});
+      if(delivery)verifiedChildren.push(snapshot);
     }catch(error){throw unverified(error,scopeFor(threadId,metadata));}
   }
+  return verifiedChildren;
 }
 
 function currentChildControls(home:string,runtime:ManagedRuntime):RuntimeRecord{
@@ -253,7 +267,7 @@ export async function codexHookRestartReadiness(rpc:RpcClient,id:string,options?
   try{
     const thread=await (options?assertCodexFamilyWork(rpc,id,options):assertRootWork(rpc,id));
     let history:string|undefined;
-    if(thread.path){const info=statSync(thread.path,{bigint:true,throwIfNoEntry:false});if(info)history=`${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;}
+    if(thread.path){const info=statSync(thread.path,{bigint:true,throwIfNoEntry:false});if(info)history=`${info.dev}:${info.ino}:${info.birthtimeNs}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;}
     const last=thread.turns?.at(-1);return{ready:true,progress:[thread.status?.type,thread.status?.activeFlags,last?.id,last?.status,history]};
   }catch(error){
     if(!options&&(!(error instanceof BridgeError)||!['session_busy','delivery_unsettled','native_work_unverified'].includes(error.code)))throw error;
@@ -263,17 +277,58 @@ export async function codexHookRestartReadiness(rpc:RpcClient,id:string,options?
   }
 }
 
+const missingDurableHistory=()=>new BridgeError('history_not_persisted','目标没有可核验的完整持久历史，未执行重启。');
+
+/** Confirms the thread's latest terminal turn record has been flushed cleanly to its rollout file. */
 export async function durable(thread:CodexThread,deadline?:number):Promise<void>{
   const last=thread.turns?.at(-1);
-  if(!last||!['completed','failed','interrupted'].includes(last.status)||!thread.path||!existsSync(thread.path))throw new BridgeError('history_not_persisted','目标没有可核验的完整持久历史，未执行重启。');
+  if(!last||!['completed','failed','interrupted'].includes(last.status)||!thread.path)throw missingDurableHistory();
+  const file=thread.path,sessionId=thread.id,turnId=last.id;
+  const expires=deadline===undefined?Infinity:performance.now()+codexEvidenceTimeout(deadline,10000);
+  const first=await readDurableProof(file,sessionId,turnId,expires);if(!first)return;
 
-  const timeout=deadline===undefined?undefined:codexEvidenceTimeout(deadline,10000),stream=createReadStream(thread.path,{encoding:'utf8'}),lines=createInterface({input:stream,crlfDelay:Infinity});
-  const timer=timeout===undefined?undefined:setTimeout(()=>stream.destroy(new BridgeError('timeout','读取 Codex 已保存的会话记录超时，这次没有重启。')),timeout);
+  const until=Math.min(expires,performance.now()+250);if(performance.now()>=until)throw first;
+  let failure=first;
   try{
-    for await(const line of lines){
-      let record:any;try{record=JSON.parse(line);}catch{continue;}
-      if(record.type==='event_msg'&&['task_complete','turn_complete','turn_aborted'].includes(record.payload?.type)&&record.payload.turn_id===last.id)return;
+    const error=await settleFileRead(async()=>{
+      const value=await readDurableProof(file,sessionId,turnId,until);if(value)failure=value;return value;
+    },error=>error!==undefined,until);
+    if(error)throw error;
+  }catch(error){
+    if(error instanceof BridgeError&&error.code==='timeout'&&until<expires&&performance.now()<expires)throw failure;
+    throw error;
+  }
+}
+
+async function readDurableProof(file:string,sessionId:string,turnId:string,expires:number):Promise<BridgeError|undefined>{
+  const fd=await open(file,'r').catch(()=>undefined);if(!fd)throw missingDurableHistory();
+  try{
+    const read=rolloutReads(fd),stat=await fd.stat({bigint:true}),size=Number(stat.size);
+    if(!stat.isFile()||!Number.isSafeInteger(size))throw missingDurableHistory();
+    const checkTime=()=>{if(performance.now()>=expires)throw new BridgeError('timeout','读取 Codex 已保存的会话记录超时，这次没有重启。');};
+    const observation=await observeRolloutHeader(read,size,sessionId,expires),{header}=observation;
+    checkTime();if(!header){if(observation.pending)return missingDurableHistory();throw missingDurableHistory();}
+    if((await read(size-1,1))[0]!==10)return missingDurableHistory();
+    let found=false;
+    const scan=(start:number,tail=false)=>scanRollout(read,new RolloutFrames(start,undefined,tail),size,frame=>{
+      if(frame.kind!=='line'||tail&&!frame.bytes.includes(turnId))return;
+      const record=parseCodexRolloutRecord(frame.bytes);
+      if(record?.type==='event_msg'&&['task_complete','turn_complete','turn_aborted'].includes(record.payload?.type)&&record.payload.turn_id===turnId){found=true;return false;}
+    },expires);
+
+    const tailStart=Math.max(header.end,size-16*1024*1024);
+    if(tailStart>header.end){
+      try{await scan(tailStart,true);}catch(error){
+        if(!(error instanceof BridgeError)||error.code!=='history_invalid_utf8')throw error;
+      }
+      checkTime();
     }
-  }finally{clearTimeout(timer);lines.close();stream.destroy();}
-  throw new BridgeError('history_not_persisted','末轮结束记录尚未落盘，未执行重启；请稍后重试。');
+    if(!found)await scan(header.end);
+    checkTime();currentRollout(file,stat);
+    if(found)return;
+  }catch(error){
+    if(error instanceof BridgeError&&error.code==='history_changed')return error;
+    throw error;
+  }finally{await fd.close();}
+  return new BridgeError('history_not_persisted','末轮结束记录尚未落盘，未执行重启；请稍后重试。');
 }

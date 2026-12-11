@@ -110,8 +110,7 @@ test('L2 决策通知确定未提交后可重新准入，同一前台边界最�
   health.enqueue(pair.id,f.c.id,{id,source:'managed_recovery',kind:'codex_recycle_decision:'+f.x.id,factKey:'same-decision',message:'等待当前接收方处理',tier:4,state:'pending'});
   const offer=()=>health.prepare(pair.id,f.c.id,id);
   assert.ok(offer());health.outcome(pair.id,f.c.id,id,'pending');
-  t.mock.timers.tick(59999);assert.equal(offer(),undefined,'未提交重试仍遵守一分钟限频');
-  t.mock.timers.tick(1);assert.ok(offer());health.outcome(pair.id,f.c.id,id,'pending');
+  assert.ok(offer(),'明确未提交的重试不消费实际唤醒冷却');health.outcome(pair.id,f.c.id,id,'pending');
   for(let index=0;index<5;index++){t.mock.timers.tick(60001);assert.equal(offer(),undefined);}
   assert.equal(health.retryHold(pair.id,f.c.id,id),'notice_retry_held');
   f.broker.turnEnds.begin(f.store.peer(f.c.id),'next-foreground');f.broker.turnEnds.stopped(f.store.peer(f.c.id),'next-foreground');

@@ -13,7 +13,7 @@ import { ownedProcesses, releaseOwnedProcess, rememberOwnedChild } from '../../p
 import type { BridgeConfig, DeliveryResult, Endpoint, ModelProfile, Peer, PermissionClass, RegisterInput } from '../../types.js';
 import type { DeliveryMessage } from '../../broker/delivery/file-references.js';
 import type { RuntimeAvailability } from '../../broker/health/contracts.js';
-import type { TurnHealth } from '../../broker/health/turn-health.js';
+import type { DeliveryTurnEvidence, TurnHealth } from '../../broker/health/turn-health.js';
 import type { EffectiveModelProfile } from '../../broker/profiles/partner-profile.js';
 import { AcpClient, type AcpConfigOption, type AcpPermissionOutcome, type AcpPermissionRequest, type AcpSessionResult } from './acp-client.js';
 
@@ -36,10 +36,35 @@ interface ManagedAgySession {
   cancelledTurn?:string;
   health?:TurnHealth;
   tools:Map<string,string>;
+  toolStates:Map<string,string>;
+  completedTools:number;
+  lastMessageId?:string;
+  deliveryTurn?:DeliveryTurnEvidence;
   pendingPermissions:Map<string,{cancel:()=>void}>;
 }
 
 const AGY_ACP_SYSTEM_APPEND='You are running as a background Antigravity (AGY) partner in agybridge paired with Codex. Reply to partner messages via the codex MCP tools (mcp_codex_send_message / mcp_codex_answer_question) and include in_reply_to when answering a Codex task message. Do not call wait_partner in background mode.';
+export const AGY_ACP_EAGER_MCP_SERVERS=['codex'] as const;
+export function agyAcpSessionMeta():Record<string,unknown>{
+  return{
+    systemPrompt:{append:AGY_ACP_SYSTEM_APPEND},
+    antigravity:{eagerMcpServers:[...AGY_ACP_EAGER_MCP_SERVERS]},
+  };
+}
+
+function hasSubstantiveAcpContent(update:any):boolean{
+  const extract=(value:unknown):boolean=>{
+    if(typeof value==='string')return value.length>0;
+    if(Array.isArray(value))return value.some(extract);
+    if(value&&typeof value==='object'){
+      const record=value as Record<string,unknown>;
+      if(typeof record.text==='string'&&record.text.length>0)return true;
+      if(record.content!==undefined)return extract(record.content);
+    }
+    return false;
+  };
+  return extract(update?.content)||extract(update?.text)||extract(update?.rawOutput);
+}
 
 function extractProfile(result:AcpSessionResult|undefined):{model?:string;effort?:string|number}{
   const options=result?.configOptions??[];
@@ -112,6 +137,24 @@ export class AgyAdapter extends EventEmitter {
 
   healthOf(peerId:string):TurnHealth|undefined{
     return this.sessionByPeer(peerId)?.health;
+  }
+
+  lastMessageIdOf(peerId:string):string|undefined{
+    return this.sessionByPeer(peerId)?.lastMessageId;
+  }
+
+  completedToolsOf(peerId:string):number{
+    return this.sessionByPeer(peerId)?.completedTools??0;
+  }
+
+  deliveryTurn(peer:Peer,endpoint?:Endpoint):DeliveryTurnEvidence|undefined{
+    if(peer.host!=='agy')return;
+    const session=this.sessionByPeer(peer.id);
+    if(!session||!session.sessionId||session.sessionId!==peer.sessionId)return;
+    if(endpoint&&(endpoint.mode!=='agy-acp'||endpoint.epoch!==session.epoch))return;
+    const health=session.health,turn=session.deliveryTurn??health?.deliveryTurn;
+    if(!turn||!health||health.retry||health.state==='failed'||health.state==='needsHuman')return;
+    if(turn.kind==='completed'?health.state==='ready':health.state!=='ready')return{...turn};
   }
 
   private acpMcpServers(configHome:string):unknown[]{
@@ -208,29 +251,63 @@ export class AgyAdapter extends EventEmitter {
 
   private wireSession(session:ManagedAgySession):void{
     const {client,peerId,sessionId}=session;
+    const markSubstantive=(now:number)=>{
+      if(!session.health)return;
+      session.health.lastProgressAt=now;
+      if(session.inFlightTurn){
+        session.deliveryTurn={kind:'working',at:now};
+        session.health.deliveryTurn=session.deliveryTurn;
+      }
+    };
     client.on('update',(params:any)=>{
       const update=params?.update;
       if(!update||typeof update!=='object'||params.sessionId!==sessionId||this.sessions.get(peerId)!==session)return;
       const now=Date.now();
-      if(session.health){
-        session.health.lastEventAt=now;
-        session.health.lastProgressAt=now;
-      }
+      if(session.health)session.health.lastEventAt=now;
       const kind=update.sessionUpdate;
       if(kind==='tool_call'){
         const id=String(update.toolCallId??update.id??randomUUID());
         const name=String(update.title??update.name??'tool');
+        const status=typeof update.status==='string'&&update.status?update.status:'running';
         session.tools.set(id,name);
+        session.toolStates.set(id,status);
         if(session.health){
           session.health.tools=[...session.tools.values()];
           if(!session.pendingPermissions.size)session.health.state='waitingTool';
         }
-      }else if(kind==='tool_call_update'&&(update.status==='completed'||update.status==='failed')){
-        if(update.toolCallId)session.tools.delete(String(update.toolCallId));
+        markSubstantive(now);
+      }else if(kind==='tool_call_update'){
+        const id=update.toolCallId!==undefined?String(update.toolCallId):typeof update.id==='string'?update.id:undefined;
+        const status=typeof update.status==='string'?update.status:'';
+        const prev=id?session.toolStates.get(id):undefined;
+        const terminal=status==='completed'||status==='failed';
+        let substantive=false;
+        if(terminal){
+          if(id)session.tools.delete(id);
+          if(prev!=='completed'&&prev!=='failed'){
+            session.completedTools++;
+            substantive=true;
+          }
+          if(id)session.toolStates.set(id,status);
+        }else{
+          if(status&&status!==prev){
+            if(id)session.toolStates.set(id,status);
+            substantive=true;
+          }
+          if(hasSubstantiveAcpContent(update))substantive=true;
+        }
         if(session.health){
           session.health.tools=[...session.tools.values()];
           if(!session.tools.size&&session.inFlightTurn&&!session.pendingPermissions.size)session.health.state='running';
         }
+        if(substantive)markSubstantive(now);
+      }else if(kind==='agent_message_chunk'||kind==='agent_thought_chunk'){
+        const msgId=typeof update.messageId==='string'&&update.messageId?update.messageId:undefined;
+        const newMsg=msgId!==undefined&&msgId!==session.lastMessageId;
+        if(newMsg)session.lastMessageId=msgId;
+        if(newMsg||hasSubstantiveAcpContent(update))markSubstantive(now);
+      }else if(kind==='plan'){
+        if(Array.isArray(update.entries)&&update.entries.length>0)markSubstantive(now);
       }else if(kind==='config_option_update'&&Array.isArray(update.configOptions)){
         session.advertised.configOptions=update.configOptions;
         const profile=extractProfile({configOptions:update.configOptions as AcpConfigOption[]});
@@ -318,7 +395,7 @@ export class AgyAdapter extends EventEmitter {
       const created=await spawned.client.newSession({
         cwd:peer.cwd,
         mcpServers:this.acpMcpServers(spawned.configHome),
-        _meta:{systemPrompt:{append:AGY_ACP_SYSTEM_APPEND}},
+        _meta:agyAcpSessionMeta(),
       });
       if(!created.sessionId)throw new BridgeError('agy_launch_failed','AGY ACP 未返回有效的 sessionId。');
       const requested=profile??this.modelProfile?.(peer);
@@ -342,6 +419,8 @@ export class AgyAdapter extends EventEmitter {
         model:applied.model??initial.model,
         effort:applied.effort??initial.effort,
         tools:new Map(),
+        toolStates:new Map(),
+        completedTools:0,
         pendingPermissions:new Map(),
       };
       this.sessions.set(peer.id,session);
@@ -379,12 +458,13 @@ export class AgyAdapter extends EventEmitter {
       guard?.();
       await spawned.client.initialize();
       const mcpServers=this.acpMcpServers(spawned.configHome);
+      const meta=agyAcpSessionMeta();
       let resumed:AcpSessionResult;
       try{
-        resumed=await spawned.client.resumeSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers,_meta:{systemPrompt:{append:AGY_ACP_SYSTEM_APPEND}}});
+        resumed=await spawned.client.resumeSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers,_meta:meta});
       }catch(resumeError){
         try{
-          resumed=await spawned.client.loadSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers});
+          resumed=await spawned.client.loadSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers,_meta:meta});
         }catch(loadError){
           const missing=[resumeError,loadError].find(error=>error instanceof BridgeError&&error.code==='-32002');
           if(missing)throw new BridgeError('session_not_found',describeError(missing));
@@ -409,6 +489,8 @@ export class AgyAdapter extends EventEmitter {
         model:profile.model??peer.model,
         effort:profile.effort??peer.effort,
         tools:new Map(),
+        toolStates:new Map(),
+        completedTools:0,
         pendingPermissions:new Map(),
       };
       this.sessions.set(peer.id,session);
@@ -441,7 +523,11 @@ export class AgyAdapter extends EventEmitter {
     const now=Date.now();
     session.inFlightTurn=turnId;
     session.tools.clear();
-    session.health={turnId,state:'running',lastEventAt:now,lastProgressAt:now,tools:[]};
+    session.toolStates.clear();
+    session.completedTools=0;
+    session.lastMessageId=undefined;
+    session.deliveryTurn={kind:'starting',at:now};
+    session.health={turnId,state:'running',lastEventAt:now,lastProgressAt:now,tools:[],source:'agy-acp',deliveryTurn:session.deliveryTurn};
     this.emit('state',session.sessionId,'busy');
     const promptPromise=session.client.prompt(session.sessionId,formatPartnerEnvelope(message,sender));
     void promptPromise.then(result=>{
@@ -449,8 +535,10 @@ export class AgyAdapter extends EventEmitter {
       this.cancelPermissions(session);
       session.inFlightTurn=undefined;
       session.tools.clear();
+      if(typeof result?.messageId==='string'&&result.messageId)session.lastMessageId=result.messageId;
       const finishedAt=Date.now();
-      session.health={turnId,state:'ready',completion:result?.stopReason??'end_turn',lastEventAt:finishedAt,lastProgressAt:finishedAt,tools:[]};
+      session.deliveryTurn={kind:'completed',at:finishedAt};
+      session.health={turnId,state:'ready',completion:result?.stopReason??'end_turn',lastEventAt:finishedAt,lastProgressAt:finishedAt,tools:[],source:'agy-acp',deliveryTurn:session.deliveryTurn};
       if(this.sessions.get(peer.id)!==session)return;
       this.emit('state',session.sessionId,'ready');
       this.emit('turnCompleted',session.sessionId,turnId);
@@ -460,7 +548,8 @@ export class AgyAdapter extends EventEmitter {
       session.inFlightTurn=undefined;
       session.tools.clear();
       const finishedAt=Date.now();
-      session.health={turnId,state:'failed',error:describeError(error),lastEventAt:finishedAt,lastProgressAt:finishedAt,tools:[]};
+      session.deliveryTurn=undefined;
+      session.health={turnId,state:'failed',error:describeError(error),lastEventAt:finishedAt,lastProgressAt:finishedAt,tools:[],source:'agy-acp'};
       if(!session.client.isClosed&&this.sessions.get(peer.id)===session){
         this.emit('state',session.sessionId,'ready');
         this.emit('diagnostic',`AGY ACP turn ${turnId} 失败：${describeError(error)}`);

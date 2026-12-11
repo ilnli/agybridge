@@ -20,6 +20,7 @@ import { temporary } from './support/temporary.js';
 import { FakeAdapter } from './support/fake-adapter.js';
 import { CodexAdapter } from '../hosts/codex/adapter.js';
 import { Broker, type Adapters } from '../broker/coordinator.js';
+import { hostControlFailure } from '../hosts/host-control.js';
 import { bootstrapPolicyRejected, restoreBootstrapKey } from '../hosts/codex/codex-isolation.js';
 import { selectHostLaunch } from '../hosts/host-launch.js';
 import { processIdentity } from '../process/process.js';
@@ -459,18 +460,18 @@ for(const failure of ['policy','unrecorded'] as const)for(const pending of [fals
     return request(...args);
   });
   const code=failure==='policy'?'policy_verification_failed':'takeover_profile_unverified';
-  await assert.rejects(adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:async()=>()=>{}}),{code});
+  await assert.rejects(adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:{purpose:'takeover',authorize:async()=>()=>{}}}),{code});
   const status=hostingStatus(store,store.peer(peer.id));assert.equal(status?.phase,'blocked');assert.ok(status&&'reason' in status);assert.equal(status.reason,code);
   assert.match(status.user_step!,failure==='policy'?/approvalPolicy.*权限改回/:/设置改动记进会话记录/);assert.equal(adapter.hasSubscription(store.peer(peer.id),endpoint),false);
   assert.equal(!!runtimeFor(home,{id:runtimeId})!.value.sessionVerification,pending);assert.deepEqual(calls,['thread/loaded/list','thread/resume']);
   if(pending||failure==='unrecorded'){
-    await assert.rejects(adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:async()=>()=>{}}),{code});
+    await assert.rejects(adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:{purpose:'takeover',authorize:async()=>()=>{}}}),{code});
     assert.equal(hostingStatus(store,store.peer(peer.id))?.phase,'blocked');assert.equal(verifyingEvents,0,'相同失败重试不能清掉原原因、短暂显示为核验中');
     assert.deepEqual(calls,['thread/loaded/list','thread/resume','thread/loaded/list','thread/resume']);
   }
   if(failure==='unrecorded'){
     appendFileSync(file,row('event_msg',{type:'thread_settings_applied',thread_id:id,thread_settings:{...saved,reasoning_effort:'medium'}}),'utf8');
-    await adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:async()=>()=>{}});
+    await adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:{purpose:'takeover',authorize:async()=>()=>{}}});
     assert.equal(hostingStatus(store,store.peer(peer.id))?.phase,'background');assert.equal(runtimeFor(home,{id:runtimeId})!.value.sessionVerification,undefined);
     assert.equal(adapter.hasSubscription(store.peer(peer.id),store.endpoint(peer.id)!),true);
     assert.deepEqual(calls,['thread/loaded/list','thread/resume','thread/loaded/list','thread/resume','thread/loaded/list','thread/resume']);
@@ -499,7 +500,7 @@ for(const failure of ['timeout','busy','guard','plain','stale'] as const)test('�
     if(args[0]==='thread/resume'&&failure!=='stale'){args[2]?.beforeSend?.();throw fault;}return request(...args);
   });
   let failedEvents=0,verifyingEvents=0;adapter.on('sessionVerificationFailed',()=>{failedEvents++;});adapter.on('sessionVerifying',()=>{verifyingEvents++;});
-  await assert.rejects(adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:async()=>()=>{if(failure==='guard')throw fault;}}),
+  await assert.rejects(adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:{purpose:'takeover',authorize:async()=>()=>{if(failure==='guard')throw fault;}}}),
     failure==='stale'?{code:'owned_subscription_waiting'}:error=>error===fault);
   assert.equal(failedEvents,0);assert.equal(verifyingEvents,0);assert.equal(hostingGate(store,store.peer(peer.id)),false);
   assert.equal(hostingRecord(store,store.peer(peer.id))?.verificationError,undefined);
@@ -530,7 +531,7 @@ for(const outcome of ['ended','replaced','success'] as const)test('接管结束�
       reasoningEffort:outcome==='success'?'high':'medium',serviceTier:'priority',approvalPolicy:'never',approvalsReviewer:'user'}});
   })().catch(error=>rpc.receive({id:message.id,error:{code:-32000,message:String(error)}}));},()=>{});
   t.after(()=>rpc.close());adapter.connect=async()=>rpc;(adapter as any).clients.set(endpoint.address,rpc);
-  const attaching=adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:()=>takeovers.codexSubscriptionGuard(store.peer(peer.id),endpoint)});
+  const attaching=adapter.attach(store.peer(peer.id),endpoint,{subscribeLoaded:{purpose:'takeover',authorize:()=>takeovers.codexSubscriptionGuard(store.peer(peer.id),endpoint)}});
   if(outcome==='success')await attaching;else await assert.rejects(attaching,{code:'takeover_profile_unverified'});
   assert.equal(failedEvents,0);assert.equal(hostingRecord(store,store.peer(peer.id))?.verificationError,undefined);
   assert.equal(adapter.hasSubscription(store.peer(peer.id),store.endpoint(peer.id)!),outcome==='success');
@@ -641,8 +642,9 @@ for(const inbound of [true,false])test('中断权限核验的重启门禁按目�
 });
 
 test('启动权限不支持只认原生明确拒绝，不把超时、配置损坏或认证失败固化',()=>{
-  for(const stderr of ['unknown field permissions.nxbridge_bootstrap','unsupported permissions.nxbridge_bootstrap','nxbridge_bootstrap does not exist'])assert.equal(bootstrapPolicyRejected({cause:{code:1,stderr}}),true);
-  for(const error of [{cause:{code:'ETIMEDOUT',stderr:'unknown nxbridge_bootstrap'}},{cause:{code:1,signal:'SIGTERM',stderr:'invalid default_permissions'}},{cause:{code:1,stderr:'unknown field default_permissions'}},{cause:{code:1,stderr:'invalid config.toml line 5'}},{cause:{code:1,stderr:'TOML parse error: unexpected field default_permissions'}},{cause:{code:1,stderr:'authentication failed'}},new Error('command -c default_permissions failed')])assert.equal(bootstrapPolicyRejected(error),false);
+  for(const stderr of ['unknown field permissions.nxbridge_bootstrap','unsupported permissions.nxbridge_bootstrap','nxbridge_bootstrap does not exist'])assert.equal(bootstrapPolicyRejected(hostControlFailure('codex',[],{code:1,stderr})),true);
+  for(const native of [{code:'ETIMEDOUT',stderr:'unknown nxbridge_bootstrap'},{code:1,signal:'SIGTERM',stderr:'invalid default_permissions'},{code:1,stderr:'unknown field default_permissions'},{code:1,stderr:'invalid config.toml line 5'},{code:1,stderr:'TOML parse error: unexpected field default_permissions'},{code:1,stderr:'authentication failed'}])assert.equal(bootstrapPolicyRejected(hostControlFailure('codex',[],native)),false);
+  assert.equal(bootstrapPolicyRejected(new Error('command -c default_permissions failed')),false);
 });
 
 test('恢复已登记路由只读核对用户根会话与分叉，其余路由沿用订阅前核验',async t=>{

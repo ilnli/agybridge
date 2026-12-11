@@ -7,10 +7,11 @@ import { serveMcp } from '../integration/mcp/server.js';
 import { BrokerSession } from '../ipc/ipc.js';
 import { RpcClient } from '../ipc/rpc.js';
 import {atomicJson} from '../shared/files.js';
+import {BridgeError,DeliveryError} from '../shared/errors.js';
 import type { Peer } from '../types.js';
 import { temporary } from './support/temporary.js';
 
-async function mcp(t:TestContext,kind:Peer['kind'],options:{disabled?:boolean;enabled?:boolean;hookReceipt?:boolean}={}){
+async function mcp(t:TestContext,kind:Peer['kind'],options:{disabled?:boolean;enabled?:boolean;hookReceipt?:boolean;toolError?:BridgeError;sendResult?:unknown;selectionError?:BridgeError}={}){
   const home=temporary(t),before={AGYBRIDGE_HOME:process.env.AGYBRIDGE_HOME,CODEX_HOME:process.env.CODEX_HOME};
   process.env.AGYBRIDGE_HOME=home;process.env.CODEX_HOME=path.join(home,'codex');
   t.after(()=>{for(const [key,value]of Object.entries(before))if(value===undefined)delete process.env[key];else process.env[key]=value;});
@@ -21,6 +22,11 @@ async function mcp(t:TestContext,kind:Peer['kind'],options:{disabled?:boolean;en
   t.mock.method(connection,'request',async(method:string,params:any)=>{
     calls.push({method,params});
     if(method==='mcp.register')return{id:'registered-member',kind,enabled:options.enabled??true};
+    if(method==='send'){
+      if(options.toolError)throw options.toolError;
+      return Object.hasOwn(options,'sendResult')?options.sendResult:{status:'queued',persisted:true,message_id:'accepted-message'};
+    }
+    if(method==='pair.selection.resolve'&&options.selectionError)throw options.selectionError;
     if(method==='hook.client.mcp')return{output:{hookSpecificOutput:{hookEventName:'PostToolUse',additionalContext:'隐藏 hook 输出'}},...(options.hookReceipt?{receipt:'receipt-after-send'}:{})};
     return{ok:true};
   });
@@ -65,4 +71,39 @@ test('隐藏 hook 不出现在模型清单，输出写出后才确认回执且�
   assert.notEqual(result.isError,true);assert.equal(JSON.parse(result.content[0]!.text).hookSpecificOutput.additionalContext,'隐藏 hook 输出');
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls.map(call=>call.method),['hook.client.mcp','hook.client.ack']);
+});
+
+test('MCP 发信只凭当前消息回执确认入账，断线时保留原调用编号',async t=>{
+  for(const scenario of [
+    {label:'入账',options:{},outcome:'accepted',error:false,persisted:true},
+    {label:'旧窗口停用',options:{disabled:true},outcome:'rejected',error:true,persisted:false},
+    {label:'协调器登记停用',options:{enabled:false},outcome:'rejected',error:true,persisted:false},
+    {label:'原消息仍是草稿',options:{sendResult:{status:'lineage_held',selection_id:'saved-draft',persisted:true}},outcome:'held',error:false,persisted:false},
+    {label:'没有消息编号的回执',options:{sendResult:{status:'sent',persisted:true}},outcome:'unknown',error:true},
+    {label:'确认途中断开',options:{toolError:new DeliveryError('disconnected','回执途中断开',true)},outcome:'unknown',error:true},
+  ])await t.test(scenario.label,async t=>{
+    const f=await mcp(t,'root',scenario.options);
+    const result=await f.client.callTool({name:'send_message',arguments:{message:'原消息'},_meta:{threadId:'root',sessionId:'root',callId:'original-call'}}) as {isError?:boolean;content:{text:string}[]};
+    const value=JSON.parse(result.content[0]!.text);
+    assert.equal(Boolean(result.isError),scenario.error);assert.equal(value.send_outcome,scenario.outcome);
+    assert.equal(value.persisted,scenario.persisted);
+    assert.equal(value.message_id,scenario.outcome==='accepted'?'accepted-message':undefined);
+    const sends=f.calls.filter(call=>call.method==='send');
+    assert.equal(sends.length,scenario.outcome==='rejected'?0:1);
+    if(sends.length)assert.equal(value.request_id,sends[0]!.params.actor.callId);
+    if(scenario.outcome==='unknown')assert.equal(value.uncertain,true);
+  });
+});
+
+test('MCP 已收到原消息回执，随后丢失托管选择响应仍确认原消息入账',async t=>{
+  const f=await mcp(t,'root',{
+    sendResult:{status:'selection_required',reason:'hosting',selection_id:'hosting-choice',persisted:true,message_id:'original-message'},
+    selectionError:new DeliveryError('disconnected','托管查询断开',true),
+  });
+  const result=await f.client.callTool({name:'send_message',arguments:{message:'原消息'},_meta:{threadId:'root',sessionId:'root'}}) as {isError?:boolean;content:{text:string}[]};
+  const value=JSON.parse(result.content[0]!.text);
+  assert.equal(result.isError,undefined);assert.equal(value.send_outcome,'accepted');
+  assert.equal(value.message_id,'original-message');assert.equal(value.selection_id,'hosting-choice');
+  assert.equal(value.selection_error,'disconnected');
+  assert.equal(f.calls.filter(call=>call.method==='send').length,1);
 });

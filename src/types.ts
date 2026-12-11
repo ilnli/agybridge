@@ -77,6 +77,7 @@ export interface Peer {
 export interface CodexPermissionEvidence {sandbox?:string;approval?:PermissionClass;autoReview?:boolean}
 export interface Endpoint {
   nativeSession?:{transcriptPath?:string;transcriptPathFallback?:boolean;interactive?:boolean;artifactsDir?:string};
+  modelObservation?:{sessionId:string;model:string|null;observedAt?:number};
   codexPermissionObservation?:FieldObservation<CodexPermissionEvidence>;
   peerId: string;
   epoch: string;
@@ -93,6 +94,7 @@ export interface Endpoint {
   bridge?: {pid:number;procStart:string};
   bindingEpoch?: string;
   runtimeId?: string;
+  managedSessionId?: string;
   processKind?: 'foreground' | 'app-server';
   codexPermission?: CodexPermissionEvidence;
   daemon?: {address:string;rootSessionId?:string;forkedFromId?:string;sandbox?:string;approval?:PermissionClass;autoReview?:boolean};
@@ -223,4 +225,5 @@ export const HEALTH_WAKE_NOTICE = 'agybridge: runtime health notice pending; cur
 export const completionWakeId=(prompt:unknown):string|undefined=>typeof prompt==='string'&&prompt.startsWith(HEALTH_WAKE_NOTICE+'\n')?/^\[agybridge completion_notice=([^\]\s]+)\]/.exec(prompt.slice(HEALTH_WAKE_NOTICE.length+1))?.[1]:undefined;
 export const isEmbeddedWake=(prompt:unknown):boolean=>prompt===WAKE_NOTICE||prompt==='agybridge: agy msg pending -> agy.receive_messages()'||prompt===HEALTH_WAKE_NOTICE||completionWakeId(prompt)!==undefined;
 
+export const KNOWN_HOSTS: readonly Host[] = ['agy', 'codex'];
 export function otherHost(host: Host): Host { return host === 'agy' ? 'codex' : 'agy'; }

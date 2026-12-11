@@ -314,7 +314,7 @@ public static class NxHookIdentity {
   Console.InputEncoding=new UTF8Encoding(false);Console.OutputEncoding=new UTF8Encoding(false);
   if(args.Length>=2&&args[0]=="read-result"){
    if(args[1]!="probe"&&args[1]!="ancestors"&&args[1]!="process"&&args[1]!="job-members"
-    &&args[1]!="codex"&&args[1]!="agy"&&args[1]!="codex-hook"&&args[1]!="agy-hook")return 1;
+    &&args[1]!="codex"&&args[1]!="agy"&&args[1]!="codex-hook"&&args[1]!="agy-hook"&&args[1]!="broker-pipe-owner"&&args[1]!="file-owners")return 1;
    TextWriter originalOutput=Console.Out;
    using(StringWriter result=new StringWriter()){
     int code;Console.SetOut(result);
@@ -361,6 +361,8 @@ public static class NxHookIdentity {
    if(args.Length>0&&args[0]=="job-root")return NxJobHolder.Declare(args);
    if(args.Length>0&&(args[0]=="job-members"||args[0]=="job-stop"))return Job(args);
    if(args.Length>0&&args[0]=="ancestors")return Ancestors(args);
+   if(args.Length==2&&args[0]=="file-owners")return NxFileOwners.Run(args[1]);
+   if(args.Length==5&&args[0]=="broker-pipe-owner")return NxBrokerPipeOwner.Query(args);
    string host=args.Length==2?args[0]:"codex";bool hook=host=="codex-hook"||host=="agy-hook";if(hook)host=host.Substring(0,host.Length-5);bool exact=host=="process";if(!exact&&host!="codex"&&host!="agy")throw new ArgumentException("invalid native host");
    uint pid;if((args.Length!=1&&args.Length!=2)||!UInt32.TryParse(args[args.Length-1],out pid)||pid==0)throw new ArgumentException("invalid ancestor pid");
    HashSet<uint> seen=new HashSet<uint>();long childCreated=Int64.MaxValue;
@@ -381,7 +383,38 @@ public static class NxHookIdentity {
   finally{foreach(IntPtr handle in handles)CloseHandle(handle);}
  }
 }
-                                                   
+static class NxBrokerPipeOwner {
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe,out uint pid);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetProcessTimes(IntPtr process,out long created,out long exited,out long kernel,out long user);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr process,uint milliseconds);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+ [DllImport("advapi32.dll",SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+ public static int Query(string[] args) {
+  uint expected=UInt32.Parse(args[2]);long started=Int64.Parse(args[3]);int timeout=Int32.Parse(args[4]);
+  if(args[1].Length==0){Console.Write(SameUser(expected,started)?"true":"false");return 0;}
+  bool verified=false;
+  using(var pipe=new System.IO.Pipes.NamedPipeClientStream(".",args[1],System.IO.Pipes.PipeDirection.InOut,System.IO.Pipes.PipeOptions.None,System.Security.Principal.TokenImpersonationLevel.Anonymous)) {
+   pipe.Connect(timeout);
+   uint pid;if(!GetNamedPipeServerProcessId(pipe.SafePipeHandle,out pid))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+   verified=pid==expected&&SameUser(pid,started);
+  }
+  Console.Write(verified?"true":"false");return 0;
+ }
+ static bool SameUser(uint pid,long started){
+  IntPtr process=OpenProcess(0x101000,false,pid),token=IntPtr.Zero;
+  if(process==IntPtr.Zero)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  try{
+   long created,exited,kernel,user;
+   if(!GetProcessTimes(process,out created,out exited,out kernel,out user)||!OpenProcessToken(process,8,out token))
+    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+   using(var actual=new System.Security.Principal.WindowsIdentity(token))
+   using(var own=System.Security.Principal.WindowsIdentity.GetCurrent()){
+    return created==started&&actual.User.Equals(own.User)&&WaitForSingleObject(process,0)==258;
+   }
+  }finally{if(token!=IntPtr.Zero)CloseHandle(token);CloseHandle(process);}
+ }
+}
 public static class NxOwnedCommand {
  [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct Startup {public int cb;public string reserved,desktop,title;public int x,y,width,height,xchars,ychars,fill,flags;public short show,reservedSize;public IntPtr reservedBytes,input,output,error;}
  [StructLayout(LayoutKind.Sequential)] struct StartupEx {public Startup startup;public IntPtr attributes;}
@@ -517,5 +550,39 @@ public static class NxOwnedCommand {
    if(report!=null)report.Dispose();else if(status!=null)status.Dispose();
    if(initialized)DeleteProcThreadAttributeList(attributes);if(attributes!=IntPtr.Zero)Marshal.FreeHGlobal(attributes);if(list!=IntPtr.Zero)Marshal.FreeHGlobal(list);if(jobList!=IntPtr.Zero)Marshal.FreeHGlobal(jobList);
   }
+ }
+}
+public static class NxFileOwners {
+ [StructLayout(LayoutKind.Sequential)] struct UniqueProcess {public uint pid;public System.Runtime.InteropServices.ComTypes.FILETIME started;}
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct ProcessInfo {
+  public UniqueProcess process;
+  [MarshalAs(UnmanagedType.ByValTStr,SizeConst=256)] public string name;
+  [MarshalAs(UnmanagedType.ByValTStr,SizeConst=64)] public string service;
+  public uint type,status,session;
+  [MarshalAs(UnmanagedType.Bool)] public bool restartable;
+ }
+ [DllImport("rstrtmgr.dll",CharSet=CharSet.Unicode)] static extern int RmStartSession(out uint handle,int flags,StringBuilder key);
+ [DllImport("rstrtmgr.dll",CharSet=CharSet.Unicode)] static extern int RmRegisterResources(uint handle,uint count,string[] files,uint apps,IntPtr processes,uint services,IntPtr names);
+ [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint handle,out uint needed,ref uint count,[In,Out] ProcessInfo[] info,ref uint reasons);
+ [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint handle);
+ public static int Run(string file){
+  uint handle;
+  int error=RmStartSession(out handle,0,new StringBuilder(33));if(error!=0)throw new System.ComponentModel.Win32Exception(error);
+  try{
+   error=RmRegisterResources(handle,1,new string[]{file},0,IntPtr.Zero,0,IntPtr.Zero);
+   if(error!=0)throw new System.ComponentModel.Win32Exception(error);
+   uint needed=0,count=0,reasons=0;ProcessInfo[] rows=null;
+   do{
+    error=RmGetList(handle,out needed,ref count,rows,ref reasons);
+    if(error==234&&needed>(rows==null?0:rows.Length)){count=needed;rows=new ProcessInfo[count];}
+    else if(error!=0)throw new System.ComponentModel.Win32Exception(error);
+   }while(error==234);
+   var output=new List<string>();
+   for(int i=0;i<count;i++){
+    var start=rows[i].process.started;long ticks=((long)(uint)start.dwHighDateTime<<32)|(uint)start.dwLowDateTime;
+    output.Add("{\\"pid\\":"+rows[i].process.pid+",\\"name\\":"+NxHookIdentity.Json(rows[i].name??"")+",\\"startedAt\\":"+NxHookIdentity.Json(ticks.ToString())+"}");
+   }
+   Console.Write("["+String.Join(",",output.ToArray())+"]");return 0;
+  }finally{RmEndSession(handle);}
  }
 }`)+windowsJobHolderSource;

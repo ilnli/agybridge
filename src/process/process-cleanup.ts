@@ -52,12 +52,12 @@ export async function releaseOwnedOffline(home:string,config:BridgeConfig):Promi
 }
 export async function releaseOwnedOfflineStatus(home:string,config:BridgeConfig,options:{purge?:boolean}={}):Promise<{notes:string[];pending:boolean}>{
   const notes:string[]=[],information:string[]=[],filename=path.join(home,'agybridge.db');let store:Store|undefined;
-  if(existsSync(filename))try{store=new Store(filename);}catch(error){notes.push('配对账本无法读取，保留原文件；仅按可核验的外部归属处理：'+describeError(error));}
+  if((await Promise.all(ownedProcesses(home).records.filter(value=>value.role==='broker').map(value=>ownedRecordState(value)))).some(state=>state!=='dead'))
+    return{notes:['仍有登记的协调器未确认退出，已保留账本以供核验。'],pending:true};
+  if(existsSync(filename))try{store=Store.openMaintenance(filename);}catch(error){notes.push('配对账本无法读取，保留原文件；仅按可核验的外部归属处理：'+describeError(error));}
   const codex=new CodexAdapter(config,home),agy=new AgyAdapter(config,home);
   try{
     if(store)notes.push(...await migrateLegacyOwnership(home,store));
-    for(const record of ownedProcesses(home).records.filter(value=>value.role==='broker'))try{await releaseOwnedProcess(record);}catch(error){notes.push('broker 回收未完成：'+describeError(error));}
-    if((await Promise.all(ownedProcesses(home).records.filter(value=>value.role==='broker').map(value=>ownedRecordState(value)))).some(state=>state!=='dead'))return{notes,pending:true};
     const peers=store?.peers()??[];
     for(const peer of peers.filter(value=>value.owner==='user')){
       transferOwnedPeerToUser(home,peer.id);

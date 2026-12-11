@@ -1,6 +1,7 @@
 import type { BrokerSession } from '../../ipc/ipc.js';
 import { BridgeError, describeError } from '../../shared/errors.js';
 import { codexHome } from '../../shared/local-paths.js';
+import { delay } from '../../shared/time.js';
 
 export const CODEX_HOOK_TOOL='agybridge_hook';
 const HOOK_BUDGET_MS=9000;
@@ -26,18 +27,26 @@ export class McpHook {
     try{return await Promise.race([execute(remaining),new Promise<never>((_resolve,reject)=>{timer=setTimeout(()=>reject(new BridgeError('timeout','MCP hook 已到总截止时间，结果尚未确认。')),remaining());abort=()=>reject(new BridgeError('cancelled','原生宿主已取消本次 hook，结果尚未确认。'));signal?.addEventListener('abort',abort,{once:true});})]);}
     finally{active=false;clearTimeout(timer);if(abort)signal?.removeEventListener('abort',abort);}
   }
-  async run(input:unknown,meta:Record<string,unknown>,requestId:string|number,receipts:Map<string|number,string>,signal?:AbortSignal):Promise<unknown>{
+  async run(input:unknown,meta:Record<string,unknown>,requestId:string|number,receipts:Map<string|number,string>,signal?:AbortSignal,mcpForm?:boolean):Promise<unknown>{
     const event=input as Record<string,unknown>|undefined,threadId=meta.threadId;
     if(typeof threadId!=='string'||!threadId||typeof event?.session_id!=='string'||!event.session_id||event.hook_event_name!=='PostToolUse')throw new BridgeError('unverified_identity','隐藏 hook 只接受原生线程的 PostToolUse。');
     if(this.closed||this.unhealthy)throw new BridgeError('hook_unavailable','MCP hook 正等待协调器恢复；未提交本次请求。');
     const began=Date.now();
     try{return await this.bounded(async remaining=>{
       await this.connection.connect();
-                                             
-      const timeout=remaining();
-      const reply=await this.connection.request('hook.client.mcp',{hook_pid:process.pid,config_home:codexHome(),cwd:process.cwd(),started_at:began,elapsed_ms:Date.now()-began,thread_id:threadId,input},{timeout,mutation:true});
-      remaining();if(typeof reply.receipt==='string')receipts.set(requestId,reply.receipt);
-      return reply.output??{};
+      for(let attempt=0;;attempt++){
+        const timeout=remaining();
+        let reply;
+        try{reply=await this.connection.request('hook.client.mcp',{hook_pid:process.pid,config_home:codexHome(),cwd:process.cwd(),started_at:began,elapsed_ms:Date.now()-began,thread_id:threadId,...(mcpForm===undefined?{}:{mcp_form:mcpForm}),input},{timeout,mutation:true});}
+        catch(error){
+          const detail=error as {code?:string;uncertain?:boolean};
+          if(detail.code!=='starting'||detail.uncertain!==false)throw error;
+          const left=remaining();if(attempt>=2||left<=100)return{};
+          await delay(100);continue;
+        }
+        remaining();if(typeof reply.receipt==='string')receipts.set(requestId,reply.receipt);
+        return reply.output??{};
+      }
     },this.budget,signal);}catch(error){
       if(['timeout','disconnected','broker_timeout','ENOENT','ECONNREFUSED','EPIPE'].includes((error as {code?:string}).code??'')){this.unhealthy=true;this.recover();}
       throw error;

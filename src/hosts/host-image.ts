@@ -17,10 +17,14 @@ export async function verifyHostImage(candidates:DesktopHostImages,probe:ImagePr
   return{image:candidates.images[0]!,version:output.trim()};
 }
 
+export function isRenamedWindowsHostImage(image:string,host:Host):boolean{
+  const name=path.win32.basename(image),prefix=host+'.exe.old.';
+  return name.toLowerCase().startsWith(prefix)&&/^\d+$/.test(name.slice(prefix.length));
+}
+
 export function relaunchHostImage(image:string,host:Host,platform=process.platform):string{
-  if(platform!=='win32')return updatedHostEntry(image,host)??image;
-  const basename=path.win32.basename(image),prefix=host+'.exe.old.';
-  return basename.toLowerCase().startsWith(prefix)&&/^\d+$/.test(basename.slice(prefix.length))?path.win32.join(path.win32.dirname(image),host+'.exe'):updatedHostEntry(image,host)??image;
+  if(platform==='win32'&&isRenamedWindowsHostImage(image,host))return path.win32.join(path.win32.dirname(image),host+'.exe');
+  return updatedHostEntry(image,host)??image;
 }
 
 export function updatedHostEntry(image:string,host:Host):string|undefined{

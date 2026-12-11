@@ -3,17 +3,18 @@ import { spawnPosixSupervisor } from '../process/posix/posix-supervisor.js';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync,statSync,chmodSync,writeFileSync,unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync,statSync,chmodSync,writeFileSync,unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import net from 'node:net';
-import { managedRuntimes, managedRuntimeState, managedRuntimeNativeState, removeManagedRuntime, runtimeFor, saveManagedRuntime, createRuntimeToken,managedRuntimeToken,managedRemoteAuthentication,localCodexEndpoint,type ManagedRuntime } from '../hosts/managed-runtimes.js';
+import { managedRuntimes, managedRuntimeState, managedRuntimeNativeState, reconcileManagedRuntimeConflicts, removeManagedRuntime, runtimeFor, saveManagedRuntime, createRuntimeToken,managedRuntimeToken,managedRemoteAuthentication,localCodexEndpoint,type ManagedRuntime } from '../hosts/managed-runtimes.js';
 import {atomicJson} from '../shared/files.js';
 import {ensureHome} from '../ipc/home.js';
 import {delay} from '../shared/time.js';
 import { managedMarker } from '../install/installation.js';
 import { processIdentity } from '../process/process.js';
 import { CodexAdapter,connectAppServer } from '../hosts/codex/adapter.js';
+import { verifyCodexNativeGeneration } from '../hosts/codex/codex-isolation.js';
 import {BridgeError} from '../shared/errors.js';
 import {DEFAULT_CONFIG} from '../config/defaults.js';
 import { Store } from '../storage/store.js';
@@ -31,8 +32,72 @@ test('失败状态的存活代次仍阻止与另一个预约重复启动',async 
   const home=temporary(t);await ensureHome(home);const identity=await processIdentity(process.pid),adapter=new CodexAdapter(DEFAULT_CONFIG,home);t.after(()=>adapter.close());
   saveManagedRuntime(home,record(home,'same',{state:'failed',configHome:home,pid:identity.pid,procStart:identity.startedAt}));
   saveManagedRuntime(home,record(home,'same',{state:'starting',endpoint:'unix://second',configHome:home}));
+  assert.throws(()=>runtimeFor(home,{peerId:'same'}),{code:'runtime_ambiguous'});
   const connecting=t.mock.method(adapter,'connect',async()=>assert.fail('多个未退出代次不能先选一个再核对'));
   await assert.rejects(adapter.ensureEndpoint(home,'same'),{code:'runtime_ambiguous'});assert.equal(connecting.mock.callCount(),0);
+});
+
+test('真实存活的两个代次都保留；一个退出后复用原端点连接和会话',async t=>{
+  const home=temporary(t);await ensureHome(home);
+  const other=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true}),closed=once(other,'close');
+  t.after(async()=>{if(other.exitCode===null&&other.signalCode===null)other.kill();await closed;});
+  await once(other,'spawn');
+  const current=await processIdentity(process.pid),earlier=await processIdentity(other.pid!),sessionId=randomUUID();
+  const survivor=record(home,'same',{state:'ready',sessionId,pid:current.pid,procStart:current.startedAt});
+  const stale=record(home,'same',{state:'failed',sessionId,pid:earlier.pid,procStart:earlier.startedAt});
+  saveManagedRuntime(home,survivor);saveManagedRuntime(home,stale);
+  const adapter=new CodexAdapter(DEFAULT_CONFIG,home);t.after(()=>adapter.close());
+  const declaration=t.mock.method(adapter as any,'declareRuntimeNative',async()=>current);
+  const connecting=t.mock.method(adapter,'connect',async()=>({}) as any);
+  const sharedClient={close:t.mock.fn()};(adapter as any).clients.set(survivor.endpoint,sharedClient);
+  await assert.rejects(adapter.ensureEndpoint(home,'same',undefined,sessionId),{code:'runtime_ambiguous'});
+  const peer={id:'same'} as Parameters<CodexAdapter['restart']>[0];
+  const endpoint={address:survivor.endpoint} as Parameters<CodexAdapter['restart']>[1];
+  await assert.rejects(adapter.restart(peer,endpoint,()=>assert.fail('多个原生代次仍存活时不应执行停止预检')),{code:'runtime_ambiguous'});
+  assert.equal(await ownedProcessState(earlier),'alive');assert.equal(connecting.mock.callCount(),0);
+  other.kill();await closed;
+  assert.equal(await adapter.ensureEndpoint(home,'same',undefined,sessionId),survivor.endpoint);
+  assert.equal(declaration.mock.calls[0]?.arguments[0]?.id,survivor.id);assert.equal(sharedClient.close.mock.callCount(),0);
+  assert.equal(runtimeFor(home,{id:stale.id})?.value.nativeExited,true);
+  assert.equal(runtimeFor(home,{peerId:'same'})?.value.id,survivor.id);
+});
+
+test('核验跨异步边界时保护更新后的原代记录与未结算提交',async t=>{
+  const home=temporary(t);await ensureHome(home);const identity=await processIdentity(process.pid);
+  const current=record(home,'same',{state:'ready',endpoint:'unix://live',pid:identity.pid,procStart:identity.startedAt});
+  const stale=record(home,'same',{state:'ready',pid:identity.pid,procStart:identity.startedAt+'-old',unregisteredCreation:{attempt:randomUUID(),cwd:home}});
+  saveManagedRuntime(home,current);saveManagedRuntime(home,stale);
+  const receipt=await recordSpawnedProcess(home,{role:'codex-runtime',identity:{...identity,startedAt:stale.procStart!},proof:{kind:'spawn',launchId:stale.id}});
+  const preview=await reconcileManagedRuntimeConflicts(home,{peerId:'same'},{probeAll:true,dryRun:true});
+  assert.deepEqual(preview.exits,[stale.id]);
+  assert.equal(runtimeFor(home,{id:stale.id})?.value.state,'ready');
+  const checking=reconcileManagedRuntimeConflicts(home,{peerId:'same'});
+  const updated={...stale,sessionId:randomUUID()};saveManagedRuntime(home,updated);
+  await assert.rejects(checking,{code:'runtime_changed'});
+  assert.equal(runtimeFor(home,{id:stale.id})?.value.state,'ready');
+  await reconcileManagedRuntimeConflicts(home,{peerId:'same'});await pruneDeadProcessRecords(home);
+  const kept=runtimeFor(home,{id:stale.id})?.value;
+  assert.equal(kept?.nativeExited,true);assert.equal(kept?.launchReady,true);assert.equal(kept?.sessionId,updated.sessionId);
+  assert.deepEqual(kept?.unregisteredCreation,stale.unregisteredCreation);
+  assert.ok(ownedProcesses(home).records.some(({id})=>id===receipt.id));
+});
+
+test('Linux 同 PID 同启动 tick 的上一轮系统启动记录也应收敛',{skip:process.platform!=='linux'},async t=>{
+  const home=temporary(t);await ensureHome(home);const identity=await processIdentity(process.pid);
+  const current=record(home,'same',{state:'ready',pid:identity.pid,procStart:identity.startedAt});
+  const stale=record(home,'same',{state:'ready',pid:identity.pid,procStart:identity.startedAt,bootId:'previous-boot'});
+  saveManagedRuntime(home,current);saveManagedRuntime(home,stale);
+  await reconcileManagedRuntimeConflicts(home);
+  assert.equal(runtimeFor(home,{id:stale.id})?.value.nativeExited,true);
+  assert.equal(runtimeFor(home,{peerId:'same'})?.value.id,current.id);
+});
+
+test('预检完成后出现另一个后台预约时不会提交新启动',async t=>{
+  const home=temporary(t);await ensureHome(home);const adapter=new CodexAdapter(DEFAULT_CONFIG,home);t.after(()=>adapter.close());
+  const runtimeId=randomUUID(),pending=record(home,'same');
+  t.mock.method(adapter as any,'prepareRuntimeLaunch',async()=>({authenticatedLoopback:true,launch:{notes:[],env:{AGYBRIDGE_OWNED_LAUNCH:'codex:'+runtimeId}}}));
+  await assert.rejects(adapter.ensureEndpoint(home,'same',undefined,undefined,undefined,()=>saveManagedRuntime(home,pending)),{code:'runtime_changed'});
+  assert.equal(runtimeFor(home,{peerId:'same'})?.value.id,pending.id);assert.equal(runtimeFor(home,{id:runtimeId}),undefined);
 });
 
 test('原生恢复只借用同配置目录中实际加载的明确会话，死代次与未加载线程不接管',async t=>{
@@ -43,6 +108,20 @@ test('原生恢复只借用同配置目录中实际加载的明确会话，死�
   const seen:string[]=[];t.mock.method(adapter,'sessionState',async(peer:{sessionId:string},endpoint:{address:string})=>{seen.push(endpoint.address);return peer.sessionId==='exact-id'?'alive':'dead';});
   assert.equal((await adapter.loadedRuntime('exact-id',home))?.id,a.id);assert.deepEqual(seen,[a.endpoint]);
   assert.equal(await adapter.loadedRuntime('unloaded-id',home),undefined);assert.equal(managedRuntimes(home).length,3,'核验不能创建或恢复后台');
+});
+
+test('Windows 前台配置目录的大小写别名复用当前运行时',{skip:process.platform!=='win32'},async t=>{
+  const home=temporary(t),configHome=temporary(t),alias=configHome.toUpperCase();
+  const native=await processIdentity(process.pid),adapter=new CodexAdapter(DEFAULT_CONFIG,home);
+  t.after(()=>adapter.close());
+  await ensureHome(home);
+  const runtime=record(home,'foreground',{peerId:undefined,configHome,pid:native.pid,procStart:native.startedAt,state:'ready',threadUnloadDelaySecs:0});
+  saveManagedRuntime(home,runtime);
+  t.mock.method(adapter as any,'declareRuntimeNative',async()=>native);
+  t.mock.method(adapter as any,'prepareRuntimeLaunch',async()=>assert.fail('同一个配置目录不能另启运行时'));
+  t.mock.method(adapter,'connect',async()=>({}) as any);
+  assert.equal(await adapter.ensureEndpoint(home,undefined,undefined,undefined,alias),runtime.endpoint);
+  assert.equal(managedRuntimes(home).length,1);
 });
 
 test('认证后台凭证不进入状态与参数，原窗口认证选择保持不变，回收记录一并删除凭证',async t=>{
@@ -82,7 +161,8 @@ test('端口复用、失败和歧义记录不能向陌生监听者发送托管�
   saveManagedRuntime(home,{...value,state:'failed'});assert.equal(localCodexEndpoint(home,value.endpoint),false);assert.throws(()=>managedRuntimeToken(home,value.endpoint),{code:'runtime_endpoint_unverified'});
   await assert.rejects(connectAppServer(value.endpoint,DEFAULT_CONFIG,undefined,home),{code:'runtime_endpoint_unverified'});assert.equal(connections,0);
   saveManagedRuntime(home,value);saveManagedRuntime(home,{...value,id:randomUUID()});assert.equal(localCodexEndpoint(home,value.endpoint),false);
-  await assert.rejects(connectAppServer(value.endpoint,DEFAULT_CONFIG,undefined,home),{code:'runtime_ambiguous'});assert.equal(connections,0);
+  await assert.rejects(connectAppServer(value.endpoint,DEFAULT_CONFIG,undefined,home),{code:'runtime_endpoint_unverified'});assert.equal(connections,0);
+  assert.ok(managedRuntimes(home).every(({value})=>value.nativeExited));
 });
 
 test('每个成员保留独立运行时，旧单文件只读并列，不覆盖其他成员',async t=>{
@@ -151,7 +231,7 @@ test('退休的原生代次不制造活动预约歧义；无关损坏归属保�
 test('握手前失败仍回收本次创建的完整容器，并允许下次重新启动',{timeout:60000},async t=>{
   if(!await requireIndependentWindows(t))return;
   const home=temporary(t);await ensureHome(home);const script=path.join(home,'failed-start.cjs'),output=path.join(home,'created.json');
-  writeFileSync(script,`const{spawn}=require('node:child_process'),fs=require('node:fs');if(process.argv.includes('--help')){process.stdout.write('fixture app-server');}else{const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(output)},JSON.stringify({wrapper:process.pid,child:child.pid,launchEnvironment:{path:process.env.PATH,pathExt:process.env.PATHEXT}}));setInterval(()=>{},1000);}`,'utf8');
+  writeFileSync(script,`const{spawn}=require('node:child_process'),fs=require('node:fs');if(process.argv.includes('--help')){process.stdout.write('fixture app-server');}else{const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true});fs.writeFileSync(${JSON.stringify(output+'.tmp')},JSON.stringify({wrapper:process.pid,child:child.pid,launchEnvironment:{path:process.env.PATH,pathExt:process.env.PATHEXT}}));fs.renameSync(${JSON.stringify(output+'.tmp')},${JSON.stringify(output)});setInterval(()=>{},1000);}`,'utf8');
   const adapter=new CodexAdapter({...DEFAULT_CONFIG,codexCommand:[process.execPath,script],codexHome:home},home);t.after(async()=>{adapter.close();assert.deepEqual(await releaseRecordedProcesses(home,()=>true),[]);});
   let attempts=0,lastId:string|undefined,identities:Awaited<ReturnType<typeof processIdentity>>[]=[],container:OwnedProcessRecord|undefined;
 
@@ -198,7 +278,7 @@ test('没有启动证明的失败预约保持未知；只有已确认没有进�
 for(const cut of ['预约后','监督进程创建后','归属登记后'] as const)test(`POSIX 创建者在${cut}被杀，下一实例核验未启动并重新创建`,{skip:process.platform==='win32',timeout:30000},async t=>{
   const home=temporary(t);await ensureHome(home);
   const script=path.join(home,'fake-codex.cjs'),started=path.join(home,'native-started'),supervisor=path.join(home,'supervisor');
-  writeFileSync(script,`const fs=require('node:fs');if(process.argv.includes('--help'))process.stdout.write('fixture app-server');else{fs.writeFileSync(${JSON.stringify(started)},process.env.AGYBRIDGE_OWNED_LAUNCH);setInterval(()=>{},1000);}`,'utf8');
+  writeFileSync(script,`const fs=require('node:fs');if(process.argv.includes('--help'))process.stdout.write('fixture app-server');else{fs.writeFileSync(${JSON.stringify(started+'.tmp')},process.env.AGYBRIDGE_OWNED_LAUNCH);fs.renameSync(${JSON.stringify(started+'.tmp')},${JSON.stringify(started)});setInterval(()=>{},1000);}`,'utf8');
   const config={...DEFAULT_CONFIG,codexCommand:[process.execPath,script],codexHome:home};
   const ownerSource=`
 import {ChildProcess} from 'node:child_process';
@@ -256,7 +336,7 @@ await adapter.ensureEndpointInner(home,'interrupted',undefined,home,undefined,un
 
 test('协调器在声明前退出，下一实例回收仅剩辅助进程的原容器再解除启动预约',{skip:process.platform==='win32',timeout:30000},async t=>{
   const home=temporary(t);await ensureHome(home);const ready=path.join(home,'undeclared.json'),stop=path.join(home,'owner-exit'),saved=record(home,'undeclared');
-  const source="const{spawn}=require('node:child_process');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.once('spawn',()=>{require('node:fs').writeFileSync(process.argv[1],JSON.stringify({pid:child.pid}));process.exit(0);});";
+  const source="const{spawn}=require('node:child_process'),fs=require('node:fs'),file=process.argv[1];const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.once('spawn',()=>{fs.writeFileSync(file+'.tmp',JSON.stringify({pid:child.pid}));fs.renameSync(file+'.tmp',file);process.exit(0);});";
   const module=(name:string)=>JSON.stringify(new URL('../'+name+'.js',import.meta.url).href),ownerSource=`import{spawnPosixSupervisor}from ${module('process/posix/posix-supervisor')};import{rememberOwnedChild}from ${module('process/owned-processes')};import{saveManagedRuntime}from ${module('hosts/managed-runtimes')};import{existsSync}from'node:fs';const saved=${JSON.stringify(saved)},home=${JSON.stringify(home)},child=spawnPosixSupervisor(process.execPath,['-e',${JSON.stringify(source)},${JSON.stringify(ready)}],{stdio:'ignore',waitForNative:true,home});const proof=await rememberOwnedChild(home,child,'codex-runtime',{peerId:saved.peerId,posixGroup:true},saved.id);saved.wrapperPid=proof.identity.pid;saved.wrapperProcStart=proof.identity.startedAt;saveManagedRuntime(home,saved);setInterval(()=>{if(existsSync(${JSON.stringify(stop)}))process.exit(0);},20);`;
   const owner=spawn(process.execPath,['--input-type=module','-e',ownerSource],{stdio:'ignore'}),closed=once(owner,'close');
   t.after(async()=>{if(owner.exitCode===null&&owner.signalCode===null)owner.kill();await closed;assert.deepEqual(await releaseRecordedProcesses(home,()=>true),[]);});
@@ -314,7 +394,7 @@ test('已退出的归档线程不再连接死端点；存活或身份不明的�
 test('包装器先退出时仍保留活跃容器，显式释放会回收其后代且不影响其他成员',{timeout:45000},async t=>{
   if(!await requireIndependentWindows(t))return;
   const home=temporary(t);await ensureHome(home);const output=path.join(home,'descendant.json'),exit=path.join(home,'exit-wrapper');
-  const args=['-e',`const{spawn}=require('node:child_process'),fs=require('node:fs');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true,detached:process.platform==='win32'});fs.writeFileSync(process.argv[1],JSON.stringify({pid:child.pid,wrapper:process.pid}));setInterval(()=>{if(fs.existsSync(process.argv[2]))process.exit(0);},25);`,output,exit],launchId=randomUUID();
+  const args=['-e',`const{spawn}=require('node:child_process'),fs=require('node:fs');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',windowsHide:true,detached:process.platform==='win32'});fs.writeFileSync(process.argv[1]+'.tmp',JSON.stringify({pid:child.pid,wrapper:process.pid}));fs.renameSync(process.argv[1]+'.tmp',process.argv[1]);setInterval(()=>{if(fs.existsSync(process.argv[2]))process.exit(0);},25);`,output,exit],launchId=randomUUID();
   let wrapper:OwnedProcessRecord|undefined,supervisor:ReturnType<typeof spawnPosixSupervisor>|undefined;
   if(process.platform==='win32')wrapper=await launchIndependentWindows({home,executable:process.execPath,args,cwd:home,env:process.env,logfile:path.join(home,'wrapper.log'),role:'codex-runtime',peerId:'a',launchId});
   else{supervisor=spawnPosixSupervisor(process.execPath,args,{stdio:'ignore',waitForNative:true,home});await once(supervisor,'spawn');wrapper=await rememberOwnedChild(home,supervisor,'codex-runtime',{peerId:'a',posixGroup:true},launchId);}
@@ -336,6 +416,24 @@ test('包装器先退出时仍保留活跃容器，显式释放会回收其后�
   assert.equal(await adapter.releaseRuntime([],saved.endpoint),undefined);
   assert.equal(await ownedProcessState(wrapper.identity),'dead');assert.equal(await ownedProcessState(descendant),'dead');assert.equal(runtimeFor(home,{peerId:'a'}),undefined);
   await pruneDeadProcessRecords(home);assert.equal(runtimeFor(home,{peerId:'b'})?.value.error,b.error);
+});
+
+test('Linux 原生程序更新删除旧入口后，已登记的别名仍可核验同一运行代次',{skip:process.platform!=='linux'},async t=>{
+  const home=temporary(t),binary=path.join(home,'alias'),ready=path.join(home,'ready'),runtime=record(home,'alias');
+  copyFileSync(process.execPath,binary);
+  const script="const fs=require('node:fs');fs.writeFileSync(process.argv[1]+'.tmp',String(process.pid));fs.renameSync(process.argv[1]+'.tmp',process.argv[1]);setInterval(()=>{},1000);";
+  const wrapper=spawnPosixSupervisor(binary,['-e',script,ready],{stdio:'ignore',waitForNative:true,home});
+  const receipt=await rememberOwnedChild(home,wrapper,'codex-runtime',{peerId:runtime.peerId,posixGroup:true},runtime.id);
+  assert.ok(receipt);t.after(()=>releaseOwnedProcess(receipt));
+  const deadline=Date.now()+5000;
+  while(!existsSync(ready)){assert.ok(Date.now()<deadline,'别名进程未启动');await delay(20);}
+  const native=await processIdentity(Number(readFileSync(ready,'utf8')));
+  await declareOwnedNative(receipt,native);
+  const candidate={...runtime,pid:native.pid,procStart:native.startedAt};
+  assert.equal((await verifyCodexNativeGeneration(candidate,home)).image,binary);
+  unlinkSync(binary);
+  assert.equal((await verifyCodexNativeGeneration(candidate,home)).image,binary+' (deleted)');
+  await assert.rejects(verifyCodexNativeGeneration({...candidate,kind:'legacy'},home),{code:'unowned_runtime'});
 });
 
 test('无关原生大帧触及传输保护，保留明确原因且不无限扩大历史响应上限',async t=>{

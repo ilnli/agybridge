@@ -99,11 +99,13 @@ export async function readWindowsProcessArguments(identity:Pick<ProcessIdentity,
 async function readWindowsIdentity(pid:number,home:string,host:'codex'|'agy'|'codex-hook'|'agy-hook'|'process',timeout:number):Promise<{pid:number;parentPid:number;image:string;launchImage:string;procStart:string;procStartTicks:string;commandLine:string}>{
   const deadline=performance.now()+timeout,helper=await windowsHookIdentityHelper(home,remainingTime(deadline,10000)),began=performance.now();
   try{
-    return await readProcessSnapshot(helper,[host,String(pid)],Math.min(deadline,began+2000));
+    return await readProcessSnapshot(helper,[host,String(pid)],deadline);
   }
   catch(error){
     if((error as BridgeError).code==='process_census_incomplete')throw error;
     const detail=error as Error&{code?:string|number;signal?:string;killed?:boolean;stderr?:string};
+    if(host==='process'&&detail.code===1&&detail.stderr?.trim()==='native exact process missing')
+      throw new BridgeError('process_missing','会话进程已经结束。');
     throw new BridgeError('process_identity_unknown',`Windows 原生身份查询未完成（耗时 ${Math.round(performance.now()-began)}ms，退出码 ${detail.code??'未知'}，信号 ${detail.signal??'无'}，终止 ${detail.killed===true}）：${detail.stderr?.trim()||detail.message}`);
   }
 }
@@ -111,6 +113,18 @@ async function readWindowsIdentity(pid:number,home:string,host:'codex'|'agy'|'co
 export async function readWindowsProcessGenerations(pids:number[],timeout:number):Promise<{pid:number;generation?:string;ticks?:string;missing?:boolean}[]>{
   const deadline=performance.now()+timeout,helper=await windowsHookIdentityHelper(identityHome(),timeout);
   return readProcessSnapshot(helper,['probe',...pids.map(String)],deadline);
+}
+
+export async function windowsBrokerPipeOwner(address:string|undefined,identity:Pick<ProcessIdentity,'pid'|'startedAt'>,deadline:number):Promise<boolean>{
+  const name=address?.slice('\\\\.\\pipe\\'.length)??'';
+  const helper=await windowsHookIdentityHelper(undefined,remainingTime(deadline,3000));
+  return readProcessSnapshot<boolean>(helper,['broker-pipe-owner',name,String(identity.pid),identity.startedAt,
+    String(remainingTime(deadline,1000))],deadline);
+}
+
+export async function readWindowsFileOwners(filename:string,deadline:number):Promise<{pid:number;startedAt:string}[]>{
+  const helper=await windowsHookIdentityHelper(undefined,remainingTime(deadline,3000));
+  return readProcessSnapshot(helper,['file-owners',filename],deadline);
 }
 
                                      

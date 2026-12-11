@@ -177,10 +177,12 @@ test('单个冲突核验失败不阻止其他成员恢复，失败留下可定�
   assert.ok(store.events().some(event=>event.type==='pump.failed'&&(event.data as any).stage==='managed_conflict:'+x.id));
 });
 
-test('冲突窗口死亡后解除阻塞；正在启动的后台不能被旧端点死亡证明抢先接续',async t=>{
+test('正在启动的后台保持原生命周期，新窗口的发送等待明确的同会话归属',async t=>{
   const {store}=fixture(t),home=path.resolve('/isolated/launching-codex'),old=store.register(registration('codex','launching',{endpoint:{mode:'app-server',address:'unix://old',epoch:'old',pid:90101,procStart:'old',configHome:home,runtimeId:'old-runtime'}})),partner=store.register(window('agy','launching-partner',90102));store.updatePeer(old.id,{owner:'nxbridge'});store.pair(partner.id,old.id);store.setSetting('managedRecovery:'+old.id,{state:'recovering'});
-  let states:('alive'|'dead')[]=['alive','dead'];const recovery=new WindowRecovery(store,async()=>states,async()=>{}),fresh=await recovery.register(registration('codex','launching',{endpoint:{mode:'app-server',address:'unix://user',epoch:'user',pid:90103,procStart:'user',configHome:home}}));
-  assert.notEqual(fresh.id,old.id);assert.ok(store.setting('managedSessionConflict:'+old.id));states=['dead'];await recovery.retry(()=>{});assert.equal(store.setting('managedSessionConflict:'+old.id),null);assert.equal(store.peer(old.id).state,'offline');
+  const recovery=new WindowRecovery(store,async()=>['alive','dead'],async()=>assert.fail('启动中的后台通道不能停用')),fresh=await recovery.register(registration('codex','launching',{endpoint:{mode:'app-server',address:'unix://user',epoch:'user',pid:90103,procStart:'user',configHome:home}}));
+  assert.notEqual(fresh.id,old.id);assert.equal(store.setting('managedSessionConflict:'+old.id),undefined);
+  assert.equal(store.peer(old.id).state,'ready');assert.equal(store.peer(old.id).owner,'nxbridge');
+  assert.throws(()=>recovery.assertUnbound(fresh),{code:'lineage_choice'});
 });
 
 test('共享 app-server 仍活但原生线程卸载后解除冲突，不等共享后台退出',async t=>{

@@ -1,5 +1,5 @@
 import { connectBroker, ensureBroker, installationEnabled, serviceOrigin } from '../ipc/ipc.js';
-import {preflightIpcTokenRepair,repairIpcToken} from '../ipc/token-repair.js';
+import {preflightIpcTokenRepair,repairIpcToken} from '../install/ipc-token-repair.js';
 import {bridgeHome} from '../shared/local-paths.js';
 import {delay} from '../shared/time.js';
 import { processIdentity } from '../process/process.js';
@@ -8,6 +8,7 @@ import { reserveBrokerStartup } from '../broker/broker-startup.js';
 import { recordBackgroundState } from './background-state.js';
 import {BridgeError,DeliveryError} from '../shared/errors.js';
 import { verifyBackgroundContext } from './background-preflight.js';
+import {readBrokerUpgradePending} from '../ipc/broker-upgrade.js';
 
                                      
 export async function bootstrapBackground(home=bridgeHome(),services:{preflight?:typeof verifyBackgroundContext}={}):Promise<{text:string}>{
@@ -25,11 +26,16 @@ export async function bootstrapBackground(home=bridgeHome(),services:{preflight?
     recordBackgroundState(home);
     return{text:`后台协调器已在独立运行（进程 ${current.pid}），无需重复操作。`};
   }
+  const assertUpgradeComplete=()=>{
+    if(readBrokerUpgradePending(home))throw new BridgeError('broker_upgrade_pending','协调器升级尚未完成，本次没有启动或切换协调器。请在 AGY/Codex 等 AI 工具之外的普通 PowerShell 窗口里重新运行 agybridge update。');
+  };
+  assertUpgradeComplete();
   await(services.preflight??verifyBackgroundContext)(home);
   const origin=await serviceOrigin(),caller=origin.find(value=>value.pid===process.pid);
   if(!caller)throw new BridgeError('broker_origin_unverified','无法核验引导命令的原生进程身份。');
   const release=await reserveBrokerStartup(home,caller);
   try{
+    assertUpgradeComplete();
     if(needsTokenRepair)await repairIpcToken(home,release);
     if(current){
       const identity=await processIdentity(current.pid);

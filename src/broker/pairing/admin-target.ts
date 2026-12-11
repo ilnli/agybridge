@@ -19,7 +19,7 @@ export async function administrativeTarget(args:string[]):Promise<TargetSelector
       result.role=value;continue;
     }
     const key=fields[flag as keyof typeof fields];
-    if(!key||!value||value.startsWith('-')||hasPrimary)throw new BridgeError('invalid_arguments','目标只能指定一项：--pair <配对ID>、--member <成员ID> 或 --session <会话ID>（可选附带 --role plan|execute）。');
+    if(!key||!value||value.startsWith('-')||hasPrimary)throw new BridgeError('invalid_arguments','目标只能指定一项：--pair <配对 ID>、--member <成员 ID> 或 --session <会话 ID>（可选附带 --role plan|execute）。');
     result[key]=value;hasPrimary=true;
   }
   if(hasPrimary)return result;

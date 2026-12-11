@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
@@ -8,7 +8,8 @@ import {bridgeHome} from '../shared/local-paths.js';
 import {CLI_PATH,PACKAGE_ROOT,COLLABORATION_GUIDE_PATH} from '../shared/package-location.js';
 import {delay} from '../shared/time.js';
 import {ensureHome} from '../ipc/home.js';
-import {preflightIpcTokenRepair,repairIpcToken} from '../ipc/token-repair.js';
+import {preflightIpcTokenRepair,repairIpcToken} from './ipc-token-repair.js';
+import {clearBrokerUpgradePending,readBrokerUpgradePending,type BrokerUpgradePending} from '../ipc/broker-upgrade.js';
 import {loadConfig} from '../config/load.js';
 import {privateDirectory} from '../process/permissions.js';
 import {runCli} from '../process/host-command.js';
@@ -23,11 +24,15 @@ import { pruneProcessOwnership, releaseOwnedOfflineStatus } from '../process/pro
 import { brokerCall } from '../ipc/ipc.js';
 import { removeInstalledWrappers, updateInstalledWrappers } from '../hosts/shell.js';
 import { cacheBelongsTo, cacheHostHome, installedCacheDirectories, inside, markMarketplace, ownsMarketplace, planShim, recoverManagedFiles, removeManagedFiles, type ManagedFile } from './installation.js';
-import { liveProcess, processIdentity } from '../process/process.js';
+import { processIdentity } from '../process/process.js';
+import { ownedProcessState } from '../process/process-stop.js';
 import { knownNativeProcesses } from '../process/native-processes.js';
 import { processRegistryRoot, processRegistryDirectory } from '../process/owned-processes.js';
-import { reserveBrokerStartup } from '../broker/broker-startup.js';
-import { updateBroker } from './setup-broker.js';
+import { reserveBrokerStartup, type StartupReservation } from '../broker/broker-startup.js';
+import { brokerOwnerFile, withBrokerOwnerGuard } from '../broker/broker-owner.js';
+import { inspectLegacyBrokers } from '../broker/broker-legacy.js';
+import { shutdownResponsiveBroker } from '../broker/broker-shutdown.js';
+import { updateBroker, type BrokerUpdate } from './setup-broker.js';
 import { activeRuntime, fileHashes, pluginFileHashes, ownsRuntime, pointerDetails, pruneRuntimes, publishSource, runtimeEntriesChanged, runtimeManifest, stageRuntime, verifyPublish, type InstallReceipt } from './runtime-install.js';
 import { managedMarker } from './installation.js';
 import { platformCompatibility, versionCompatibility, requireCodexVersion } from './compatibility.js';
@@ -43,11 +48,13 @@ export const MARKETPLACE='agybridge-local';
 const pluginInventoryArgs=(host:Host)=>['plugin','list','--json',...(host==='codex'?['--marketplace',MARKETPLACE]:[])];
 interface ConfigChange {keyPath:string;before:unknown;after:unknown}
 interface PendingSetup {runtimeDirectory:string;buildId:string;source:string;binDirectory:string|null;commands?:Partial<Record<Host,string[]|null>>;hostHomes:Record<Host,string>;requestedHomes?:Partial<Record<Host,string>>}
-interface SetupState {version:1;changes:ConfigChange[];agyInstalled:boolean;codexInstalled:boolean;marketplace:string;codexMarketplace?:boolean;disabled?:boolean;managedFiles?:ManagedFile[];cacheDirectories?:{host:Host;directory:string}[];cacheInventory?:{host:Host;directory:string;nativeVersion:string|null;observedAt:string}[];hostHomes?:Record<Host,string>;pendingSetup?:PendingSetup}
+const setupStartupWaitMs=30000;
+interface SetupState {version:1;changes:ConfigChange[];agyInstalled:boolean;codexInstalled:boolean;marketplace:string;codexMarketplace?:boolean;disabled?:boolean;managedFiles?:ManagedFile[];cacheDirectories?:{host:Host;directory:string}[];cacheInventory?:{host:Host;directory:string;nativeVersion:string|null;observedAt:string}[];hostHomes?:Record<Host,string>;pendingSetup?:PendingSetup;brokerUpgradePending?:BrokerUpgradePending;pendingReloadGuidance?:{buildId:string;reloadRequired:Record<Host,boolean>;codexPluginChanged:boolean}}
 export interface SetupServices {
   run:(host:Host,args:string[])=>Promise<string>;
   control:typeof configClient;
   broker:typeof brokerCall;
+  shutdown:typeof shutdownResponsiveBroker;
   codexDirectory:string;
   agyDirectory:string;
   binDirectories:string[];
@@ -59,9 +66,27 @@ export interface SetupServices {
   checkpoint?:(step:string)=>void;
 }
 const freshState=(home:string):SetupState=>({version:1,changes:[],agyInstalled:false,codexInstalled:false,marketplace:path.join(home,'marketplace')});
+async function purgeInstallation(target:string,startup:StartupReservation):Promise<void>{
+  const run=path.join(target,'run'),stateFile=path.join(target,'setup-state.json');
+  const directory=lstatSync(run,{throwIfNoEntry:false});
+  if(directory&&!directory.isDirectory())throw new BridgeError('broker_owner_unverified','运行目录无法核验，未清除私有数据。');
+  await withBrokerOwnerGuard(target,async()=>{
+    const {verified,unverified}=await inspectLegacyBrokers(target,{resources:true,ledgerMustBeClosed:true});
+    if(verified.length||unverified.length)throw new BridgeError('broker_legacy_unverified','旧协调器尚未确认退出，未清除私有数据。');
+    await startup.assertCurrent();
+    const state=readJson<SetupState>(stateFile);
+    if(!state.disabled||state.pendingSetup)throw new BridgeError('setup_changed','安装状态已改变，未清除私有数据。');
+    atomicJson(stateFile,{...freshState(target),disabled:true});
+    for(const name of readdirSync(target))if(name!=='run'&&name!=='setup-state.json')rmSync(path.join(target,name),{recursive:true,force:true});
+    const retained=new Set([path.basename(brokerOwnerFile(target)),'broker-startup.db','broker-upgrade-resume.db'].flatMap(name=>[name,name+'-journal',name+'-wal',name+'-shm']));
+    for(const name of readdirSync(run)){
+      if(!retained.has(process.platform==='win32'?name.toLowerCase():name))rmSync(path.join(run,name),{recursive:true,force:true});
+    }
+  });
+}
 const servicesFor=(home:string,input:Partial<SetupServices>,config=loadConfig(home))=>{
   let codexDirectory=input.codexDirectory,agyDirectory=input.agyDirectory;
-  return{run:(host:Host,args:string[])=>runCli(host,args,{config,home,timeout:30000}),control:()=>configClient(config,home),broker:brokerCall,nodeVersion:process.versions.node,entry:CLI_PATH,nativeProcesses:()=>knownNativeProcesses(home,'codex',codexDirectory??selectHostLaunch('codex',config,{home}).configHome),backgroundPreflight:verifyBackgroundContext,...input,
+  return{run:(host:Host,args:string[])=>runCli(host,args,{config,home,timeout:30000}),control:()=>configClient(config,home),broker:brokerCall,shutdown:shutdownResponsiveBroker,nodeVersion:process.versions.node,entry:CLI_PATH,nativeProcesses:()=>knownNativeProcesses(home,'codex',codexDirectory??selectHostLaunch('codex',config,{home}).configHome),backgroundPreflight:verifyBackgroundContext,...input,
     get codexDirectory(){return codexDirectory??=selectHostLaunch('codex',config,{home}).configHome;},set codexDirectory(value:string){codexDirectory=value;},
     get agyDirectory(){return agyDirectory??=selectHostLaunch('agy',config,{home}).configHome;},set agyDirectory(value:string){agyDirectory=value;},
   };
@@ -214,22 +239,30 @@ function codexReloadSteps(targets?:CodexUpdateTargets,trustPending=true,pluginCh
     ...(targets.user.length?[userLine]:[]),
   ];
 }
-export function updateGuidance(reloadRequired:Record<Host,boolean>,hookTrustRequired?:boolean,codexTargets?:CodexUpdateTargets,codexPluginChanged=true):{next:string[];notice:string}{
+export type ServiceNotSwitched={reason:string;log?:string;serving:'old'|'new'|'unknown';nextStep?:string};
+export function updateGuidance(reloadRequired:Record<Host,boolean>,hookTrustRequired?:boolean,codexTargets?:CodexUpdateTargets,codexPluginChanged=true,serviceNotSwitched?:ServiceNotSwitched):{next:string[];notice:string}{
   const trust=hookTrustRequired===true?'先做这一步：Codex 里 agybridge 的 hook 需要重新信任才会生效。在使用同一配置目录的任意一个 Codex 窗口里打开 /hooks 确认一次即可；用了别的配置目录的 Codex 要分别确认。'
     :hookTrustRequired===undefined&&reloadRequired.codex&&codexPluginChanged?'先做这一步：如果 Codex 的 /hooks 里 agybridge 的 hook 显示内容已变更，需要重新信任才会生效。在使用同一配置目录的任意一个 Codex 窗口里确认一次即可；用了别的配置目录的 Codex 要分别确认。':undefined;
-  const next=[
+  const next=serviceNotSwitched
+    ?[serviceNotSwitched.nextStep??'协调器切换结果还没确认，请重新运行 agybridge update 完成切换；会话和消息记录都保留着。']
+    :[
     ...(reloadRequired.agy?['已打开的 AGY 窗口：空闲时退出后用 agy --conversation <会话ID> 恢复，或新开 AGY 窗口即可加载新版插件与 MCP 工具。']:[]),
     ...(trust?[trust]:[]),
     ...(reloadRequired.codex?codexReloadSteps(codexTargets,hookTrustRequired!==false,codexPluginChanged):[]),
   ];
-  const base='更新完成，运行文件已复制到 agybridge 私有目录，原工程目录可以移走或删除。';
-  const notice=reloadRequired.agy||reloadRequired.codex?base+'插件内容有变化，已打开的窗口按下面的步骤操作后才会用上新版本。'
+  const serving=serviceNotSwitched?.serving==='old'?'旧版协调器仍在工作，会话和消息不受影响。'
+    :serviceNotSwitched?.serving==='new'?'新版协调器已经在运行，会话和消息记录都保留着。'
+    :'现在运行的是哪个版本的协调器、能否连上，暂时确认不了；会话和消息记录都保留着。';
+  const base=serviceNotSwitched
+    ?`更新没有全部完成：新版运行文件和插件已经装好，但协调器的切换还没确认。${serviceNotSwitched.reason.replace(/[。.]+$/,'')}。${serving}`
+    :'更新完成，运行文件已复制到 agybridge 私有目录，原工程目录可以移走或删除。';
+  const notice=serviceNotSwitched?base:reloadRequired.agy||reloadRequired.codex?base+'插件内容有变化，已打开的窗口按下面的步骤操作后才会用上新版本。'
     :trust?base+'插件内容没有变化，但 Codex 里 agybridge 的 hook 还没有重新信任，请按下面的步骤确认。'
     :base+'插件内容没有变化，这次更新不需要已打开的 AGY 和 Codex 窗口额外操作；以前就有的 Codex hook 报错（如“plugin contents changed”）仍按 agybridge status 里的清单处理。';
   return{next,notice};
 }
 
-export async function setup(options:{home?:string;prepareOnly?:boolean;dryRun?:boolean;binDirectory?:string;from?:string;commands?:Partial<Record<Host,string[]|null>>;hostHomes?:Partial<Record<Host,string>>}={},input:Partial<SetupServices>={}):Promise<unknown>{
+export async function setup(options:{home?:string;prepareOnly?:boolean;dryRun?:boolean;repairLegacy?:boolean;binDirectory?:string;from?:string;commands?:Partial<Record<Host,string[]|null>>;hostHomes?:Partial<Record<Host,string>>}={},input:Partial<SetupServices>={}):Promise<unknown>{
   const controlHome=options.dryRun&&!options.prepareOnly?mkdtempSync(path.join(tmpdir(),'agybridge-preflight-')):undefined,created=new Set<string>();
   if(options.dryRun)for(const root of [options.home??bridgeHome(),...(controlHome?[controlHome]:[])])for(let directory=processRegistryDirectory(root);!existsSync(directory);directory=path.dirname(directory))created.add(directory);
   let result:unknown;
@@ -247,7 +280,7 @@ export async function setup(options:{home?:string;prepareOnly?:boolean;dryRun?:b
 }
 
 async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input:Partial<SetupServices>,controlHome?:string):Promise<unknown>{
-  const home=options.home??bridgeHome(),needsTokenRepair=!options.prepareOnly&&await preflightIpcTokenRepair(home);
+  const home=options.home??bridgeHome(),needsTokenRepair=!options.prepareOnly&&await preflightIpcTokenRepair(home,options.repairLegacy===true);
   const recoveredCaches=await recoverRetainedCaches(home,options.dryRun||options.prepareOnly),recoveryNotes=await recoverSetup(home,options.dryRun||options.prepareOnly),config=loadConfig(home);
   const statePath=path.join(home,'setup-state.json'),state:SetupState=existsSync(statePath)?readJson(statePath):freshState(home);
   const pending=state.pendingSetup;
@@ -276,7 +309,11 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
   const selectedLaunches=input.run?undefined:Object.fromEntries((['codex','agy'] as const).map(host=>{
     try{return[host,selectHostLaunch(host,installationConfig,{home})];}catch(error){throw installationFailure(host,error);}
   }));
-  if(selectedLaunches)services.run=(host,args)=>runCli(host,args,{config:installationConfig,home:controlHome??home,timeout:30000,launch:selectedLaunches[host]});
+  if(selectedLaunches){
+    if(!input.codexDirectory)services.codexDirectory=selectedLaunches.codex!.configHome;
+    if(!input.agyDirectory)services.agyDirectory=selectedLaunches.agy!.configHome;
+    services.run=(host,args)=>runCli(host,args,{config:installationConfig,home:controlHome??home,timeout:30000,launch:selectedLaunches[host]});
+  }
   if(controlHome&&!input.control)services.control=value=>configClient(value,controlHome,selectedLaunches?.codex??selectHostLaunch('codex',value,{home}));
   const versions=await Promise.all((['agy','codex'] as const).map(async host=>{
     try{return{host,version:(await services.run(host,['--version'])).trim()};}catch(error){throw installationFailure(host,error);}
@@ -347,12 +384,13 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
   if(options.dryRun){verifyPublish(source.directory);return{dryRun:true,actions,bin:binPlan,launches,runtimeLaunches,notes:runtimeNotes,preflight,versions,notice:'仅预览，没有写入文件、配置或停止进程。'};}
   const previousRuntime=activeRuntime(home),previousManifest=previousRuntime?runtimeManifest(previousRuntime.directory):undefined;
   const candidate=await stageRuntime(home,source.directory),launcher=path.join(home,'bin','agybridge.cjs');
+  const replacesRuntime=previousRuntime!==undefined&&previousRuntime.buildId!==candidate.buildId;
   if(pending&&candidate.buildId!==pending.buildId)throw new BridgeError('setup_recovery_conflict',`${pending.runtimeDirectory} 的发布版本已改变，未切换中断前选定的运行时。请恢复原版本后再运行一次同样的命令。`);
   let repairedToken=false;
   if(needsTokenRepair){
     if(process.platform==='win32')await services.backgroundPreflight(home);
     const startup=await reserveBrokerStartup(home,await processIdentity(process.pid));
-    try{repairedToken=await repairIpcToken(home,startup);}finally{await startup();}
+    try{repairedToken=await repairIpcToken(home,startup,options.repairLegacy===true);}finally{await startup();}
   }
   const entryChanged=(names:string[])=>!!previousRuntime&&runtimeEntriesChanged(previousManifest,candidate,names);
   if(pending)candidate.source=pending.source;
@@ -370,6 +408,7 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
   services.checkpoint?.('prepared');
   const notes:string[]=[...recoveryNotes,...runtimeNotes,...(source.repair?['原来的安装来源已经不在了，这次用私有目录里已安装的版本做修复；要升级，请用 --from 指定新的 publish 目录。']:[])],updates:unknown[]=[],reloadRequired={agy:false,codex:false};
   let codexPluginChanged=false;
+  let codexManifestGuidance:{index:number;confirmed:string}|undefined;
   if(repairedToken)notes.push('已重新生成损坏的本地 IPC 令牌。');
   for(const inventory of inventories){
     const {host}=inventory;
@@ -444,7 +483,14 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
         mode=await installCodex()?'official-update':'file-sync-fallback';
       }else{
         mode='file-sync-fallback';
-        if(versionChanged)notes.push(records.every(value=>value.enabled===true)?(hostsUnknown?'无法核验本次安装已登记的 Codex 进程，只同步了插件文件；原生清单版本可能仍显示旧版，不影响使用，之后这些进程退出时再执行一次 agybridge update 即可刷新。':'本次安装已登记的 Codex 进程仍在运行，为不打断它只同步了插件文件；原生清单版本可能仍显示旧版，不影响使用，之后这些进程退出时再执行一次 agybridge update 即可刷新。'):'Codex 插件保持原有禁用或未确认的启用状态，只同步文件；原生清单版本可能仍显示旧版，启用后重新运行 update 可刷新。');
+        if(versionChanged){
+          const enabled=records.every(value=>value.enabled===true),fact=enabled?(hostsUnknown
+            ?'无法核验本次安装已登记的 Codex 进程，只同步了插件文件；原生清单版本可能仍显示旧版，不影响使用'
+            :'本次安装已登记的 Codex 进程仍在运行，为不打断它只同步了插件文件；原生清单版本可能仍显示旧版，不影响使用')
+            :'Codex 插件保持原有禁用或未确认的启用状态，只同步文件；原生清单版本可能仍显示旧版';
+          codexManifestGuidance={index:notes.length,confirmed:fact+(enabled?'，之后这些进程退出时再执行一次 agybridge update 即可刷新。':'，启用后重新运行 update 可刷新。')};
+          notes.push(fact+'。');
+        }
       }
     }
     const installed=items(await services.run('codex',pluginInventoryArgs('codex'))).filter(value=>ownedPlugin('codex',value));
@@ -466,6 +512,12 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
     atomicJson(statePath,state);
     services.checkpoint?.('cache-state:codex');
   }
+  const deferred=state.pendingReloadGuidance;
+  if(deferred){
+    reloadRequired.agy||=deferred.reloadRequired.agy;
+    reloadRequired.codex||=deferred.reloadRequired.codex;
+    codexPluginChanged||=deferred.codexPluginChanged;
+  }
   if(repairedCodexCaches.size)notes.push('已补齐并修复本次安装可核验的 Codex 插件缓存：'+[...repairedCodexCaches].join('、')+'。已打开的 Codex 会话请按下方步骤重新加载。');
   let hookTrustRequired:boolean|undefined;
   const hookClient=await services.control(installationConfig).catch(()=>undefined);
@@ -486,15 +538,44 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
   const receipt:InstallReceipt={owner:managedMarker(home),buildId:candidate.buildId,roots:[{directory:root,files:fileHashes(root)},
     ...(state.cacheDirectories??[]).map(cache=>({directory:cache.directory,files:pluginFileHashes(cache.directory,cache.host)}))]};
   const entryRefreshHomes=entryChanged(['mcp-entry.mjs'])?[...new Set((state.cacheDirectories??[]).filter(value=>value.host==='codex').map(value=>path.resolve(value.directory,'../../../../..')))]:[];
-  await commitActivation(home,state,newFiles,receipt,services.checkpoint,entryRefreshHomes);
-  const cleaned=removeManagedFiles(obsolete,home);notes.push(...cleaned.notes);state.managedFiles=[...newFiles,...cleaned.remaining];delete state.pendingSetup;atomicJson(statePath,state);
-  services.checkpoint?.('obsolete-state');
-  if(shim.notice)notes.push(shim.notice);
-  notes.push(...updateInstalledWrappers(home).notes);
-  const brokerUpdate=await updateBroker(home,candidate.manifest,services.broker,process.platform==='win32'&&!needsTokenRepair?()=>services.backgroundPreflight(home):undefined,message=>process.stderr.write(message+'\n'));
-  if(brokerUpdate.error&&!['ENOENT','ECONNREFUSED','EPIPE'].includes((brokerUpdate.error as NodeJS.ErrnoException).code??''))notes.push('broker 更新状态：'+describeError(brokerUpdate.error));
-  const runtimes=await pruneRuntimes(home);notes.push(...runtimes.notes);
-  if(process.platform==='win32'&&!brokerUpdate.windowsIndependent)notes.push('已安装。多组配对所需的独立后台还没启动：请在普通 PowerShell 运行 agybridge bootstrap。');
+  const startup=await reserveBrokerStartup(home,await processIdentity(process.pid),performance.now()+setupStartupWaitMs);
+  let brokerUpdate:BrokerUpdate;
+  try{
+    const current=readJson<SetupState>(statePath);
+    if(current.disabled!==state.disabled||JSON.stringify(current.pendingSetup)!==JSON.stringify(state.pendingSetup)||!isDeepStrictEqual(activeRuntime(home),previousRuntime))
+      throw new BridgeError('setup_changed','等待协调器期间安装目标已改变，本次未切换运行入口；请重新运行同样的命令。');
+    const hasPriorLedger=!!lstatSync(path.join(home,'agybridge.db'),{throwIfNoEntry:false});
+    const previous=readBrokerUpgradePending(home),repairLegacy=options.repairLegacy===true||previous?.repairLegacy===true;
+    if(reloadRequired.agy||reloadRequired.codex)
+      state.pendingReloadGuidance={buildId:candidate.buildId,reloadRequired,codexPluginChanged};
+    if(previous||replacesRuntime||hasPriorLedger&&(repairLegacy||!previousRuntime)){
+      state.brokerUpgradePending={buildId:candidate.buildId,
+        createdAt:previous?.buildId===candidate.buildId?previous.createdAt:Date.now(),repairLegacy};
+      atomicJson(statePath,state);
+    }else delete state.brokerUpgradePending;
+    const upgrading=state.brokerUpgradePending;
+    await commitActivation(home,state,newFiles,receipt,services.checkpoint,entryRefreshHomes);
+    const cleaned=removeManagedFiles(obsolete,home);notes.push(...cleaned.notes);state.managedFiles=[...newFiles,...cleaned.remaining];delete state.pendingSetup;atomicJson(statePath,state);
+    services.checkpoint?.('obsolete-state');
+    if(shim.notice)notes.push(shim.notice);
+    notes.push(...updateInstalledWrappers(home).notes);
+    brokerUpdate=await updateBroker(home,candidate.manifest,services.broker,process.platform==='win32'&&!needsTokenRepair?()=>services.backgroundPreflight(home):undefined,
+      message=>process.stderr.write(message+'\n'),{repairLegacy,shutdown:services.shutdown,startup,
+        ...(upgrading?{onLegacyCleared:()=>{
+          if(activeRuntime(home)?.buildId!==upgrading.buildId)throw new BridgeError('broker_changed','已发布的协调器入口发生变化，保留启动限制。');
+          clearBrokerUpgradePending(home,upgrading.buildId,upgrading.createdAt);
+        }}:{})});
+    if(brokerUpdate.restarted){
+      const completed=readJson<SetupState>(statePath);
+      if(completed.pendingReloadGuidance?.buildId===candidate.buildId){delete completed.pendingReloadGuidance;atomicJson(statePath,completed);}
+    }
+  }finally{await startup();}
+  if(brokerUpdate.legacyStopped?.length)notes.push('已确认退出的旧协调器为 '+brokerUpdate.legacyStopped.map(value=>value.pid).join('、')+'。');
+  const runtimes=brokerUpdate.restarted?await pruneRuntimes(home):{removed:[],protected:[],notes:[]};
+  notes.push(...runtimes.notes);
+  if(process.platform==='win32'&&!brokerUpdate.windowsIndependent)notes.push(brokerUpdate.failure!==undefined||readBrokerUpgradePending(home)
+    ?'协调器升级尚未完成，本次没有启动或切换协调器。请在 AGY/Codex 等 AI 工具之外的普通 PowerShell 窗口里重新运行 agybridge update。'
+    :'已安装。多组配对所需的独立后台还没启动：请在普通 PowerShell 运行 agybridge bootstrap。');
   let codexTargets:CodexUpdateTargets|undefined;
   if(reloadRequired.codex)try{
     const status=await services.broker<{peers:{id:string;host:Host;name:string;owner:string;kind:string;enabled?:boolean;sessionId?:string}[];endpoints:{peerId:string;active:boolean;pendingContext?:boolean;configHome?:string}[];capabilities?:{codexHookAutoRefresh?:boolean}}>('status',{}, {home,start:false});
@@ -503,8 +584,12 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
     const auto=status.capabilities?.codexHookAutoRefresh,configOf=(id:string)=>{const homes=status.endpoints.filter(endpoint=>endpoint.peerId===id&&endpoint.active).map(endpoint=>endpoint.configHome);return homes[0]&&homes.every(home=>home&&sameDirectory(home,homes[0]!))?homes[0]:undefined;};
     codexTargets={...(typeof auto==='boolean'?{autoRestartAvailable:auto}:{}),owned:affected.filter(peer=>peer.owner==='nxbridge').map(({id,name})=>({id,name})),user:affected.filter(peer=>peer.owner==='user').map(({id,name,sessionId})=>({name,...(sessionId?{sessionId}:{}),...(configOf(id)?{configHome:configOf(id)}:{})}))};
   }catch{}
-  const guidance=updateGuidance(reloadRequired,hookTrustRequired,codexTargets,codexPluginChanged);
-  return{installed:true,marketplace:root,command:shim.command,bin:binPlan,runtime:activeRuntime(home),retainedRuntimes:runtimes,launches,runtimeLaunches,versions,preflight,compatibility:preflight.compatibility,updates,reloadRequired,hookTrustRequired:hookTrustRequired??null,brokerRestarted:brokerUpdate.restarted,servingGeneration:brokerUpdate.servingGeneration,handoff:brokerUpdate.handoff,...(brokerUpdate.retryCommand?{retryCommand:brokerUpdate.retryCommand}:{}),toolMode:direct?'direct-namespace':'policy-controlled-mcp',notes,...guidance};
+  const failure=brokerUpdate.failure,serviceFailed=!brokerUpdate.restarted&&failure!==undefined&&!['ENOENT','ECONNREFUSED','EPIPE'].includes(failure.code??'');
+  const servingBuild=brokerUpdate.servingGeneration?.buildId;
+  const serviceNotSwitched:ServiceNotSwitched|undefined=serviceFailed?{reason:failure.message,...(failure.nextStep?{nextStep:failure.nextStep}:{}),serving:!servingBuild?'unknown':servingBuild===candidate.buildId?'new':'old',...(brokerUpdate.traceLog&&!brokerUpdate.traceError?{log:brokerUpdate.traceLog}:{})}:undefined;
+  if(!serviceNotSwitched&&codexManifestGuidance)notes[codexManifestGuidance.index]=codexManifestGuidance.confirmed;
+  const guidance=updateGuidance(reloadRequired,hookTrustRequired,codexTargets,codexPluginChanged,serviceNotSwitched);
+  return{installed:true,marketplace:root,command:shim.command,bin:binPlan,runtime:activeRuntime(home),retainedRuntimes:runtimes,launches,runtimeLaunches,versions,preflight,compatibility:preflight.compatibility,updates,reloadRequired,hookTrustRequired:hookTrustRequired??null,brokerRestarted:brokerUpdate.restarted,...(serviceNotSwitched&&failure?{brokerUpdateFailure:{phase:failure.phase,...(failure.code?{code:failure.code}:{}),message:failure.message,...(brokerUpdate.traceLog?{log:brokerUpdate.traceLog}:{}),...(brokerUpdate.traceError?{logError:brokerUpdate.traceError}:{})}}:{}),servingGeneration:brokerUpdate.servingGeneration,handoff:brokerUpdate.handoff,...(brokerUpdate.legacyStopped?.length?{legacyStopped:brokerUpdate.legacyStopped}:{}),...(brokerUpdate.retryCommand&&!serviceNotSwitched?{retryCommand:brokerUpdate.retryCommand}:{}),toolMode:direct?'direct-namespace':'policy-controlled-mcp',notes,...guidance};
 }
 
 export async function uninstall(home=bridgeHome(),options:{dryRun?:boolean;purge?:boolean}={},input:Partial<SetupServices>={}):Promise<unknown>{
@@ -545,17 +630,36 @@ export async function uninstall(home=bridgeHome(),options:{dryRun?:boolean;purge
   actions.push('停止 broker，仅回收可核验的自有后台运行时','恢复仍与安装记录一致的命名空间配置','移除未改动的自有命令与 shell wrapper');
   actions.push('删除已无活 broker 引用的自有版本目录');
   if(ownedRoot)actions.push(`删除自有插件目录 ${root}`);
-  if(options.purge)actions.push(`清除 agybridge 私有目录 ${home}；不删除两端原生会话历史`);
+  if(options.purge)actions.push(`清除 ${home} 中的 agybridge 私有数据，并保留防止旧窗口重启协调器的停用标记和锁文件`);
   if(options.dryRun)return{dryRun:true,purge:options.purge??false,actions,notes,failures,notice:'仅预览；没有写入配置、删除文件或停止进程。'};
+  const startup=options.purge&&existsSync(home)?await reserveBrokerStartup(home,await processIdentity(process.pid)):undefined;
+  try{
   const save=()=>atomicJson(filename,state);
   if(recorded||ownedRoot||existsSync(path.join(home,'run','token'))){state.disabled=true;delete state.pendingSetup;save();}
   let stopped=true;
   try{
     const identity=await services.broker<{pid:number;runtime?:{generation:string}}>('ping',{}, {home,start:false});
-    const result=await services.broker<{notes:string[]}>('shutdown',{releaseOwned:true,reason:'uninstall',expectedBroker:{pid:identity.pid,...(identity.runtime?.generation?{generation:identity.runtime.generation}:{})}},{home,start:false,mutation:true,timeout:60000});notes.push(...result.notes);
-    const end=Date.now()+15000;while(liveProcess(identity.pid)){if(Date.now()>end){stopped=false;failures.push('broker 尚未退出。');break;}await delay(50);}
-  }catch(error){if(!['ENOENT','ECONNREFUSED','EPIPE'].includes((error as NodeJS.ErrnoException).code??'')){stopped=false;failures.push('停止 broker 失败：'+describeError(error));}}
-  try{const fallback=await releaseOwnedOfflineStatus(home,config,{purge:options.purge});notes.push(...fallback.notes);if(fallback.pending)stopped=false;}catch(error){stopped=false;failures.push('自有进程离线回收未完成：'+describeError(error));}
+    if(!Number.isSafeInteger(identity?.pid)||identity.pid<=0||!identity.runtime?.generation)
+      throw new BridgeError('broker_generation_unknown','无法核验原协调器代次。');
+    const {pid,runtime:{generation}}=identity;
+    const result=await services.broker<{notes:string[]}>('shutdown',{releaseOwned:true,reason:'uninstall',expectedBroker:{pid,generation}},{home,start:false,mutation:true,timeout:60000});notes.push(...result.notes);
+    const end=Date.now()+15000;
+    for(;;){
+      const state=await ownedProcessState({pid,startedAt:generation});
+      if(state==='dead')break;
+      if(state==='unknown'||Date.now()>=end)throw new BridgeError('broker_shutdown_unconfirmed','原协调器尚未确认退出。');
+      await delay(50);
+    }
+  }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT'){stopped=false;failures.push('停止 broker 失败：'+describeError(error));}}
+  if(stopped&&existsSync(home))try{
+    await withBrokerOwnerGuard(home,async()=>{
+      const legacy=await inspectLegacyBrokers(home,{resources:options.purge,ledgerMustBeClosed:options.purge});
+      if(legacy.verified.length||legacy.unverified.length)throw new BridgeError('broker_legacy_unverified','旧协调器尚未确认退出，请运行 agybridge repair 核验。');
+      await startup?.assertCurrent();
+      const fallback=await releaseOwnedOfflineStatus(home,config,{purge:options.purge});
+      notes.push(...fallback.notes);if(fallback.pending)stopped=false;
+    });
+  }catch(error){stopped=false;failures.push('自有进程离线回收未完成：'+describeError(error));}
   if(state.agyInstalled){
     try{await services.run('agy',['plugin','uninstall','agybridge']);state.agyInstalled=false;save();}
     catch(error){if(alreadyGone(error)){state.agyInstalled=false;save();}else failures.push(`agy plugin uninstall agybridge：${describeError(error)}`);}
@@ -610,8 +714,9 @@ export async function uninstall(home=bridgeHome(),options:{dryRun?:boolean;purge
     else{
       const target=realpathSync.native(home),source=sourcePath,cwd=realpathSync.native(process.cwd());
       if(sameDirectory(target,homedir())||sameDirectory(target,cwd)||sameDirectory(target,source)||inside(target,source)&&!selfInstalled||inside(target,cwd))failures.push('私有目录实际指向工作目录或用户目录，未删除。');
-      else try{rmSync(target,{recursive:true,force:true});purged=true;}catch(error){failures.push('清除私有目录失败：'+describeError(error));}
+      else if(startup)try{await purgeInstallation(target,startup);purged=true;}catch(error){failures.push('清除私有数据失败：'+describeError(error));}
     }
   }
-  return{removed:allRemoved&&failures.length===0,wrappers,files:managed.removed,processes,purged,notes,failures,notice:options.purge&&purged?'已清除 agybridge 私有数据；两端原生会话历史保留。':'agybridge 的配置、配对账本和消息记录已保留；要一并清除，执行 uninstall --purge。'};
+  return{removed:allRemoved&&failures.length===0,wrappers,files:managed.removed,processes,purged,notes,failures,notice:options.purge&&purged?'已清除 agybridge 私有数据。停用标记和锁文件会阻止旧窗口竞争启动，两端原生会话历史仍在。':'agybridge 的配置、配对账本和消息记录已保留；要一并清除，执行 uninstall --purge。'};
+  }finally{await startup?.();}
 }

@@ -523,11 +523,17 @@ test('离线回退按最近登记时间选端点，旧代次的字典序不覆�
 test('损坏的预约在数据库中原样保留，只隔离确有未结算请求的会话，完整原生证明可持久解除',async t=>{
   const f=harness(t),healthy=f.add(),before={version:99,entries:[]},requestId=randomUUID(),endpoint=f.store.endpoint(f.x.id)!;
   f.store.event('codex.restart.requested',{requestId,peerId:f.x.id,sessionId:f.x.sessionId,expectedRuntime:codexRuntimeRoute(endpoint),hooksRefresh:true});f.store.setSetting('codexHookRestarts',before);
+  const db=(f.store as any).db;
+  db.prepare("UPDATE settings SET updated_at=0 WHERE key='codexHookRestarts'").run();
   const controller=f.reload(),issue=controller.configIssues().find(issue=>issue.code==='hooks_refresh_unavailable');assert.ok(issue&&'file'in issue);
   const archiveKey='archive_key'in issue?issue.archive_key:undefined;assert.ok(archiveKey);assert.deepEqual(JSON.parse(f.store.rawSetting(archiveKey)!),before);
+  assert.ok(db.prepare('SELECT updated_at FROM settings WHERE key=?').get(archiveKey).updated_at>0);
+  const later=Date.now()+120000;
+  f.store.maintain({historyMaxAgeMs:60000},later);assert.deepEqual(JSON.parse(f.store.rawSetting(archiveKey)!),before);
   assert.equal(controller.deliveryHold(f.x.id),'restart_incomplete');assert.equal(controller.deliveryHold(healthy.id),undefined);assert.equal(controller.runtimeIssues([f.x.id])[0]!.quarantined,true);
   controller.verified(f.store.peer(f.x.id),endpoint.runtimeId!);assert.equal(controller.deliveryHold(f.x.id),undefined);
   assert.equal(f.reload().deliveryHold(f.x.id),undefined);assert.deepEqual(JSON.parse(f.store.rawSetting(archiveKey)!),before);
+  f.store.maintain({historyMaxAgeMs:60000},later);assert.equal(f.store.rawSetting(archiveKey),undefined);
   f.store.setSetting('codexHookRestarts',before);assert.equal(f.reload().deliveryHold(f.x.id),undefined);
 });
 
@@ -552,7 +558,7 @@ test('坏预约原文含 NUL 仍完整保留，归档与替换任一步失败都
   const raw='  {损坏的预约\u0000尾部证据}\n',key='codexHookRestarts',requestId=randomUUID(),save=f.store.setSetting.bind(f.store);
   try{
     f.store.event('codex.restart.requested',{requestId,peerId:f.x.id,sessionId:f.x.sessionId,hooksRefresh:true});
-    f.store.setSetting(key,null);db.prepare('UPDATE settings SET value=? WHERE key=?').run(raw,key);
+    f.store.setSetting(key,{});db.prepare('UPDATE settings SET value=? WHERE key=?').run(raw,key);
     f.store.setSetting=(name,value)=>{if(name===key)throw Error('模拟替换写入失败');save(name,value);};
     const failed=f.reload().configIssues().find(issue=>issue.code==='hooks_refresh_unavailable');assert.ok(failed&&'error'in failed);
     assert.equal(Buffer.from(db.prepare('SELECT CAST(value AS BLOB) AS bytes FROM settings WHERE key=?').get(key)!.bytes as Uint8Array).toString('utf8'),raw);
@@ -595,4 +601,105 @@ test('损坏的安装标记不抛出整个巡检或删除诊断文件，其他�
   await f.sweep();assert.equal(f.calls.length,0);assert.equal(readFileSync(file,'utf8'),'{ 损坏的记录');
   assert.ok(f.controller.configIssues().some(issue=>issue.code==='hooks_refresh_unavailable'&&'reason'in issue&&issue.reason==='records_invalid'));
   assert.equal(f.controller.deliveryHold(f.x.id),undefined);assert.doesNotThrow(()=>f.broker.status());
+});
+
+test('维护订阅失败按代次退避，达到上限后保留诊断并等待明确重启',async t=>{
+  const f=harness(t),normalRestart=f.hooks.restart;let attempts=0;
+  f.hooks.restart=async(_peer,_endpoint,onRequest)=>{
+    attempts++;onRequest(randomUUID());f.progress();
+    throw Object.assign(new BridgeError('native_prepare_failed','恢复订阅后的隔离预检失败'),{restartPhase:'before_stop',restartMaintenanceResumeSubmitted:true});
+  };
+  f.mark();await f.sweep();assert.equal(attempts,1);
+  for(const cooldown of [5000,10000]){
+    const previous:number=attempts;
+    f.advance(cooldown-1);f.progress();await f.sweep();assert.equal(attempts,previous,'恢复订阅自身的进度不能绕过退避');
+    f.advance(1);f.progress();await f.sweep();assert.equal(attempts,previous+1);
+  }
+  const issue=f.controller.runtimeIssues([f.x.id])[0]!;
+  assert.equal(issue.state,'held');assert.equal(issue.error_code,'hooks_refresh_retry_limit');assert.equal(issue.maintenance_attempts,3);
+  assert.match(issue.retry_command!,/agybridge restart codex --member/);assert.equal(f.controller.deliveryHold(f.x.id),undefined,'准备失败不冒充停止结果不明');
+  f.reload();f.advance(60*60_000);f.progress();await f.sweep();assert.equal(attempts,3,'协调器重建或普通进度不能补充同代次额度');
+  f.store.updatePeer(f.x.id,{state:'paused',pauseReason:'restart_incomplete'});
+  const manualFailure=f.controller.runtimeIssues([f.x.id])[0]!;
+  assert.equal(manualFailure.error_code,'restart_incomplete');assert.equal(manualFailure.human_message,undefined);
+  assert.doesNotMatch(manualFailure.message,/original Codex process keeps running/);
+  f.store.updatePeer(f.x.id,{state:'ready',pauseReason:undefined});
+  f.hooks.restart=normalRestart;f.controller.completed(f.store.peer(f.x.id));await f.sweep();assert.equal(f.calls.length,1);
+});
+
+test('维护曾冷恢复也不把后续忙碌或交接拒绝计成新的冷恢复失败',async t=>{
+  const f=harness(t);let attempts=0;
+  const codes=['cold_failed','session_busy','handoff_retry','delivery_unsettled'];
+  f.hooks.restart=async(_peer,_endpoint,onRequest)=>{
+    onRequest('cold-fact-'+attempts);const first=attempts===0,code=codes[attempts++]!;
+    throw Object.assign(new BridgeError(code,'隔离的停止前拒绝'),{restartPhase:'before_stop',...(first?{restartMaintenanceResumeSubmitted:true}:{})});
+  };
+  f.mark();await f.sweep();
+  for(const cooldown of [5000,10000,20000]){f.advance(cooldown);f.progress();await f.sweep();}
+  const issue=f.controller.runtimeIssues([f.x.id])[0]!;
+  assert.equal(attempts,4);assert.equal(issue.maintenance_attempts,1);assert.notEqual(issue.error_code,'hooks_refresh_retry_limit');
+});
+
+for(const kind of ['busy','queue','process','handoff','delivery'] as const)test('维护订阅之后正常等工作不会耗尽故障额度，空闲后仍可自动更新：'+kind,async t=>{
+  const f=harness(t),normalRestart=f.hooks.restart;let attempts=0,workProgress=0;
+  Object.assign(f.hooks,{workProgress:()=>workProgress});
+  f.hooks.restart=async(_peer,_endpoint,onRequest)=>{
+    onRequest('warm-work-'+(++attempts));
+    const error=kind==='queue'?new CodexNativeWorkError('delivery_unsettled','原生仍有排队工作',{kind:'queue',threadId:f.x.sessionId!}):
+      Object.assign(new BridgeError(kind==='handoff'?'handoff_retry':kind==='delivery'?'delivery_unsettled':kind==='process'?'runtime_workload_active':'session_busy','等现有工作完成'),
+        kind==='process'?{restartBlocker:{pid:91231,procStart:'working-generation'}}:{});
+    throw Object.assign(error,{restartPhase:'before_stop',restartMaintenanceResumeSubmitted:true});
+  };
+  f.mark();await f.sweep();
+  for(let index=0;index<2;index++){workProgress++;f.advance(10000);f.progress();await f.sweep();}
+  assert.equal(attempts,3);assert.equal(f.controller.runtimeIssues([f.x.id])[0]?.maintenance_attempts,undefined);
+  assert.notEqual(f.controller.runtimeIssues([f.x.id])[0]?.error_code,'hooks_refresh_retry_limit');
+  f.hooks.restart=normalRestart;workProgress++;f.advance(10000);f.progress();await f.sweep();
+  assert.equal(f.calls.length,1,'实际工作结束后仍须自动换到新版本');
+});
+
+for(const kind of ['probe','terminal','process'] as const)test('维护接续后的未核验故障仍受次数上限约束：'+kind,async t=>{
+  const f=harness(t);let attempts=0,workProgress=0;Object.assign(f.hooks,{workProgress:()=>workProgress});
+  f.hooks.restart=async(_peer,_endpoint,onRequest)=>{
+    onRequest('unverified-'+kind+'-'+(++attempts));
+    const error=kind==='process'?Object.assign(new BridgeError('runtime_workload_unverified','无法核验进程'),{restartBlocker:{pid:91231,procStart:'unknown-generation'}}):
+      new CodexNativeWorkError(kind==='terminal'?'session_busy':'timeout','无法核验原生工作',kind==='terminal'?
+        {kind:'root_terminal',threadId:f.x.sessionId!,verdict:'unverified'}:{kind:'unverified',threadId:f.x.sessionId!});
+    throw Object.assign(error,{restartPhase:'before_stop',restartMaintenanceResumeSubmitted:true});
+  };
+  f.mark();await f.sweep();
+  for(const cooldown of [5000,10000]){workProgress++;f.advance(cooldown);f.progress();await f.sweep();}
+  assert.equal(attempts,3);assert.equal(f.controller.runtimeIssues([f.x.id])[0]?.error_code,'hooks_refresh_retry_limit');
+  f.reload();workProgress++;f.advance(600000);f.progress();await f.sweep();assert.equal(attempts,3);
+});
+
+test('未核验故障回复尚未返回时重建协调器，持久失败只记账一次',async t=>{
+  const f=harness(t);let attempts=0,entered!:()=>void,rejectPending!:(error:Error)=>void;
+  const started=new Promise<void>(resolve=>{entered=resolve;}),pending=new Promise<never>((_resolve,reject)=>{rejectPending=reject;});
+  const nativeWorkBlocker:CodexNativeWorkBlocker={kind:'unverified',threadId:f.x.sessionId!};
+  const failure=()=>Object.assign(new BridgeError('timeout','维护接续后原生探测超时'),{restartPhase:'before_stop',restartMaintenanceResumeSubmitted:true,nativeWorkBlocker});
+  f.hooks.restart=async(_peer,_endpoint,onRequest)=>{
+    attempts++;onRequest('cold-retry-'+attempts);
+    if(attempts<3)throw failure();entered();return pending;
+  };
+  f.mark();await f.sweep();f.advance(5000);f.progress();await f.sweep();
+  f.advance(10000);f.progress();const running=f.sweep();await started;
+  try{
+    f.store.event('codex.restart.result',{requestId:'cold-retry-3',error:{code:'timeout',message:'维护接续后原生探测超时',restartPhase:'before_stop',restartMaintenanceResumeSubmitted:true,nativeWorkBlocker}});
+    f.reload();await f.controller.refresh();assert.equal(f.controller.runtimeIssues([f.x.id])[0]?.maintenance_attempts,3);
+    f.reload();await f.controller.refresh();assert.equal(f.controller.runtimeIssues([f.x.id])[0]?.maintenance_attempts,3);assert.equal(attempts,3);
+  }finally{rejectPending(failure());await running;}
+});
+
+test('第三次维护若停止结果不明，优先显示真实停止故障而不是额度用尽',async t=>{
+  const f=harness(t);let attempts=0;
+  f.hooks.restart=async(_peer,_endpoint,onRequest)=>{
+    attempts++;onRequest('cold-stop-'+attempts);
+    throw Object.assign(new BridgeError(attempts<3?'native_prepare_failed':'restart_incomplete','隔离的维护失败'),
+      {restartMaintenanceResumeSubmitted:true,...(attempts<3?{restartPhase:'before_stop'}:{})});
+  };
+  f.mark();await f.sweep();for(const wait of [5000,10000]){f.advance(wait);f.progress();await f.sweep();}
+  const issue=f.controller.runtimeIssues([f.x.id])[0]!;
+  assert.equal(issue.state,'held');assert.equal(issue.error_code,'restart_incomplete');assert.equal(issue.maintenance_attempts,2);
+  assert.equal(f.controller.deliveryHold(f.x.id),'restart_incomplete');assert.doesNotMatch(issue.message,/original process retained/);
 });

@@ -19,6 +19,8 @@ import { agyHome, bridgeHome, codexHome } from '../../shared/local-paths.js';
 import { currentLaunchCapture } from '../../hosts/launch-profiles.js';
 import { ASK_TOOL, ANSWER_TOOL, codexAskSchema } from './questions.js';
 import { modelError } from './model-error.js';
+import { modelToolResult } from './model-output.js';
+import { committedSendId, sendOutcome } from './send-outcome.js';
 import { CONFIGURATION_TOOL } from '../../config/config-in-host.js';
 import { elicitPartner } from '../../broker/pairing/pair-elicitation.js';
 import { CHECKPOINT_TOOL } from '../../broker/recovery/recovery.js';
@@ -73,6 +75,7 @@ const ALWAYS_LOAD_AGY=new Set(['send_message','consult_partner','wait_partner','
 
 function agyToolWithOrchestratorArgs<T extends {name:string;inputSchema:{type:'object';properties:Record<string,unknown>;required?:readonly string[];additionalProperties?:boolean}}>(tool:T):T{
   const extra:Record<string,unknown>={};
+  if(['select_partner','partner_profile'].includes(tool.name))extra.service_tier={type:'string',description:'service tier for owned Codex partner (e.g. standard, priority)'};
   if(['send_message','ask','status','receive_messages','partner_profile','choose_partner'].includes(tool.name))extra.partner_role=AGY_PARTNER_ROLE_PROP;
   if(['send_message','ask','status'].includes(tool.name))extra.phase=AGY_PHASE_PROP;
   if(!Object.keys(extra).length)return tool;
@@ -159,6 +162,13 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
   connection.on('disconnected',()=>{startupRegistered=host!=='codex';schedule();});void maintain();
   server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:host==='codex'?[...MESSAGE_TOOLS,ASK_TOOL,ANSWER_TOOL,CONFIGURATION_TOOL,CHECKPOINT_TOOL]:agyTools()}));
   server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{
+    const sending=request.params.name==='send_message'||request.params.name==='consult_partner';
+    let sendRequestId:string|undefined;
+    const result=(value:unknown,isError=false)=>({...(isError?{isError:true}:{}),content:[{type:'text' as const,text:JSON.stringify(value)}]});
+    const off=(peer:Pick<Peer,'host'|'id'>)=>{
+      const value=memberOffResultFor(peer);
+      return sending?result(sendOutcome(value),true):result(value);
+    };
     try{
       if(request.params.name===CODEX_HOOK_TOOL){
         if(host!=='codex')throw new BridgeError('unknown_tool','此隐藏入口仅供 Codex hook 使用。');
@@ -173,7 +183,7 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
         localContext={host,sessionId:identity.actor.sessionId,...await codexRuntime!,configHome:codexHome()};
         if(disabled){
           codexPartnerActor(identity.actor,{id:disabled.peerId,kind:identity.registration.kind});
-          locallyDisabled=true;if(request.params.name!=='status')return{content:[{type:'text' as const,text:JSON.stringify(memberOffResultFor({host,id:disabled.peerId}))}]};
+          locallyDisabled=true;if(request.params.name!=='status')return off({host,id:disabled.peerId});
           actor={...identity.actor,memberId:disabled.peerId,sessionId:disabled.sessionId!};
         }else{
           locallyDisabled=false;
@@ -181,7 +191,7 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
           identity.registration.endpoint.bridge=await bridgeIdentity();
           const registered=await registerMcpIdentity<{id:string;enabled?:boolean;kind?:Peer['kind'];binding?:Actor['binding']}>(connection,'mcp.register',identity.registration);
           actor=codexPartnerActor(identity.actor,registered);
-          if(registered.enabled===false)return{content:[{type:'text' as const,text:JSON.stringify(memberOffResultFor({host,id:registered.id}))}]};
+          if(registered.enabled===false)return off({host,id:registered.id});
           await capture(actor.sessionId,await codexRuntime!);
         }
       }else{
@@ -193,20 +203,21 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
         localContext={host:'agy',sessionId:identity.actor.sessionId,pid:runtime.pid,procStart:runtime.procStart,configHome};
         const disabled=disabledMember(bridgeHome(),localContext);
         if(disabled){
-          locallyDisabled=true;if(request.params.name!=='status')return{content:[{type:'text' as const,text:JSON.stringify(memberOffResultFor({host:'agy',id:disabled.peerId}))}]};
+          locallyDisabled=true;if(request.params.name!=='status')return off({host:'agy',id:disabled.peerId});
           actor={host:'agy',sessionId:disabled.sessionId!,memberId:disabled.peerId,callId:randomUUID()};
         }else{
           locallyDisabled=false;
           identity.registration.endpoint.bridge=await bridgeIdentity();
           const agyLs=extractAgyLsConnection(process.env);
           const registered=await registerMcpIdentity<{id:string;enabled?:boolean;binding?:Actor['binding']}>(connection,'mcp.register',{...identity.registration,...(agyLs?{agyLs}:{})});
-          if(registered.enabled===false)return{content:[{type:'text' as const,text:JSON.stringify(memberOffResultFor({host:'agy',id:registered.id}))}]};
+          if(registered.enabled===false)return off({host:'agy',id:registered.id});
           await capture(identity.actor.sessionId,{pid:runtime.pid,procStart:runtime.procStart});
           actor={...identity.actor,memberId:registered.id,...(registered.binding?{binding:registered.binding}:{})};
         }
       }
       let value:unknown;
       const agyRoleArg=z.enum(['auto','plan','execute']),agyPhaseArg=z.enum(['plan','execute']);
+      const profileFields={...modelProfileSchema.shape,...(host==='agy'?{service_tier:z.string().min(1).optional()}:{})};
       switch(request.params.name){
         case'set_enabled':{const args=z.object({target:z.enum(['self','partner']),enabled:z.boolean(),user_requested:z.literal(true)}).strict().parse(request.params.arguments);value=await brokerCall('member.switch',{actor,...args},{mutation:true});if(args.target==='self'&&args.enabled)locallyDisabled=false;break;}
         case'read_messages':value=await brokerCall('messages.read',{actor,...readMessagesSchema.parse(request.params.arguments)});break;
@@ -224,14 +235,37 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
         case'consult_partner':{
           if(host!=='agy')throw new BridgeError('unknown_tool','consult_partner 仅供 AGY 会话使用。');
           const args=z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional(),partner_role:agyRoleArg.optional()}).strict().parse(request.params.arguments);
-          value=await brokerCall('send',{actor,message:args.message,...(args.in_reply_to?{in_reply_to:args.in_reply_to}:{}),reply_expected:args.reply_expected??true,agy_phase:'plan',partner_role:args.partner_role??'plan'},{mutation:true});
-          value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});
+          sendRequestId=actor.callId;
+          const original=await brokerCall('send',{actor,message:args.message,...(args.in_reply_to?{in_reply_to:args.in_reply_to}:{}),reply_expected:args.reply_expected??true,agy_phase:'plan',partner_role:args.partner_role??'plan'},{mutation:true});
+          value=original;
+          const messageId=committedSendId(original);
+          try{
+            const selected=await elicitPartner(server,original,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});
+            value=messageId&&committedSendId(selected)!==messageId?original:selected;
+          }catch(error){
+            if(!messageId)throw error;
+            value={...original,selection_error:modelError(error).code};
+          }
           break;
         }
-        case'send_message':{const args=(host==='agy'?z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional(),partner_role:agyRoleArg.optional(),phase:agyPhaseArg.optional()}):z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional()})).strict().parse(request.params.arguments);value=await brokerCall('send',{actor,...args},{mutation:true});value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});break;}
+        case'send_message':{
+          const args=(host==='agy'?z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional(),partner_role:agyRoleArg.optional(),phase:agyPhaseArg.optional()}):z.object({message:z.string().min(1),in_reply_to:z.string().optional(),reply_expected:z.boolean().optional()})).strict().parse(request.params.arguments);
+          sendRequestId=actor.callId;
+          const original=await brokerCall('send',{actor,...args},{mutation:true});
+          value=original;
+          const messageId=committedSendId(original);
+          try{
+            const selected=await elicitPartner(server,original,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});
+            value=messageId&&committedSendId(selected)!==messageId?original:selected;
+          }catch(error){
+            if(!messageId)throw error;
+            value={...original,selection_error:modelError(error).code};
+          }
+          break;
+        }
         case'choose_partner':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional()}):z.object({})).strict().parse(request.params.arguments??{});value=await brokerCall('pair.code',{actor,...args},{mutation:true});value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});break;}
-        case'select_partner':{const args=z.object({selection_id:z.string(),key:z.string().optional(),action:z.enum(['choose','create','adopt','wait','unpair','cancel']).optional(),...modelProfileSchema.shape}).strict().parse(request.params.arguments);value=await brokerCall('pair.selection.commit',{actor,...args},{mutation:true});break;}
-        case'partner_profile':{const args=(host==='agy'?modelProfileSchema.extend({action:partnerProfileAction,change_id:z.string().uuid().optional(),partner_role:agyRoleArg.optional()}):modelProfileSchema.extend({action:partnerProfileAction,change_id:z.string().uuid().optional()})).strict().parse(request.params.arguments??{});value=await brokerCall('partner.profile',{actor,...args},{mutation:args.action!=='get'});break;}
+        case'select_partner':{const {service_tier,...args}=z.object({selection_id:z.string(),key:z.string().optional(),action:z.enum(['choose','create','adopt','wait','unpair','cancel']).optional(),...profileFields}).strict().parse(request.params.arguments) as Record<string,any>;value=await brokerCall('pair.selection.commit',{actor,...args,...(service_tier!==undefined?{serviceTier:service_tier}:{})},{mutation:true});break;}
+        case'partner_profile':{const {service_tier,...args}=z.object({...profileFields,action:partnerProfileAction,change_id:z.string().uuid().optional(),...(host==='agy'?{partner_role:agyRoleArg.optional()}:{})}).strict().parse(request.params.arguments??{}) as Record<string,any>;value=await brokerCall('partner.profile',{actor,...args,...(service_tier!==undefined?{serviceTier:service_tier}:{})},{mutation:args.action!=='get'});break;}
         case'status':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional(),phase:agyPhaseArg.optional()}):z.object({})).strict().parse(request.params.arguments??{});value=await brokerCall('status',{actor,model_view:true,...args});break;}
         case'receive_messages':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional()}):z.object({})).strict().parse(request.params.arguments??{}) as {partner_role?:z.infer<typeof agyRoleArg>};value=await brokerCall('receive',args.partner_role?{actor,partner_role:args.partner_role}:actor,{mutation:true});break;}
         default:throw new BridgeError('unknown_tool','未知的搭档工具。');
@@ -241,10 +275,18 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
         const hint=await brokerCall<Record<string,unknown>>('messages.pending-hint',{...actor,hint_deadline:Date.now()+450,...(typeof metadata?.turn_id==='string'?{turnId:metadata.turn_id}:{})},{timeout:500}).catch(error=>{process.stderr.write('agybridge pending hint: '+String(error)+'\n');return{};});
         if(Object.keys(hint).length&&value&&typeof value==='object')value={...value,...hint};
       }
-      return{content:[{type:'text' as const,text:JSON.stringify(value)}]};
+      const output=modelToolResult(request.params.name,value);
+      if(sending){const outcome=sendOutcome(output,sendRequestId);return result(outcome,outcome.send_outcome==='rejected'||outcome.send_outcome==='unknown');}
+      return result(output);
     }catch(error){
       if(!(error instanceof BridgeError)&&!(error instanceof z.ZodError))process.stderr.write(JSON.stringify({type:'mcp.error',tool:request.params.name,error:error instanceof Error?error.stack:String(error)})+'\n');
-      return{isError:true,content:[{type:'text' as const,text:JSON.stringify(modelError(error))}]};
+      const {user_text:_userText,...detail}=modelError(error);
+      if(sending){
+        const uncertain=sendRequestId!==undefined&&detail.uncertain===true;
+        return result({...detail,uncertain,...(sendRequestId!==undefined?{request_id:sendRequestId}:{}),
+          ...(uncertain?{send_outcome:'unknown'}:{send_outcome:'rejected',persisted:false})},true);
+      }
+      return result(detail,true);
     }
   });
   const transport=options.transport??new StdioServerTransport(),onEnd=()=>{void server.close();};

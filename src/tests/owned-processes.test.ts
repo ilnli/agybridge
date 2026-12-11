@@ -21,6 +21,7 @@ import { migrateLegacyOwnership } from '../process/legacy-owned.js';
 import {atomicJson} from '../shared/files.js';
 import { managedMarker } from '../install/installation.js';
 import {DEFAULT_CONFIG} from '../config/defaults.js';
+import {BridgeError} from '../shared/errors.js';
 
 async function scope(t:TestContext){
   const temp=temporaryDirectory(),home=path.join(temp.directory,'bridge'),previous=process.env.AGYBRIDGE_PROCESS_REGISTRY;
@@ -33,6 +34,18 @@ async function scope(t:TestContext){
   const identity=await processIdentity(child.pid!),parent=await processIdentity(process.pid);
   return{home,child,identity,parent,closed};
 }
+
+test('Linux 停止在最后异步核验后才确认原进程代次和最终发送边界',{skip:process.platform!=='linux'},async t=>{
+  const {child,identity,closed}=await scope(t);
+  const beforeSignal=()=>assert.fail('末次核验拒绝或目标退出后不应再授权发信号');
+  await assert.rejects(stopOwnedProcess(identity,{beforeSignal,prepareSignal:async()=>{
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    throw new BridgeError('new_native_work','测试夹具新增原生工作');
+  }}),{code:'new_native_work'});
+  assert.equal(await ownedProcessState(identity),'alive');
+  await stopOwnedProcess(identity,{beforeSignal,prepareSignal:async()=>{child.kill();await closed;}});
+  assert.equal(await ownedProcessState(identity),'dead');
+});
 
 test('持久归属副本在 home 删除后仍能核验并释放本次启动进程',async t=>{
   const {home,child,identity,parent,closed}=await scope(t);

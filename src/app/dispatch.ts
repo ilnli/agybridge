@@ -2,12 +2,15 @@ import {BridgeError} from '../shared/errors.js';
 import {VERSION} from '../version.js';
 import type {Host} from '../types.js';
 import type {WrapperShell} from '../hosts/shell.js';
-import {HELP_BODY,RECOVERY_HELP} from './help.js';
+import {HELP_TEXT} from './help.js';
+import {guardCommandArgs} from './command-args.js';
 const print=(value:unknown)=>process.stdout.write(JSON.stringify(value,null,2)+'\n');
 const pick=(args:string[],name:string):string|undefined=>{const i=args.indexOf(name);return i<0?undefined:args[i+1];};
 async function getHost(value:unknown):Promise<Host>{const {z}=await import('zod');return z.enum(['agy','codex']).parse(value);}
 
 export async function dispatchCommand(command:string|undefined,args:string[]):Promise<void>{
+  const guarded=guardCommandArgs(command,args);
+  if(guarded.help){process.stdout.write(guarded.help);return;}
   switch(command){
     case 'service':{
       const {runService}=await import('../broker/service.js');
@@ -27,6 +30,20 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
       await detachService();
       break;
     }
+    case 'service-resume-upgrade':{
+      if(args.length!==1)break;
+      const {resumeBrokerUpgrade}=await import('../install/resume-broker-upgrade.js');
+      await resumeBrokerUpgrade(args[0]!);
+      break;
+    }
+    case 'broker':
+    case 'repair':{
+      const {brokerCommand,repairCommand}=await import('./commands/broker-command.js');
+      const result=await(command==='broker'?brokerCommand(args):repairCommand(args));
+      if(result&&typeof result==='object'&&'error' in result&&result.error)process.exitCode=1;
+      print(result);
+      break;
+    }
     case 'bootstrap':{
       const {bootstrapBackground}=await import('../hosts/background-bootstrap.js');
       const result=await bootstrapBackground();
@@ -44,7 +61,7 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
     case 'update':{
       const {setupArguments,SETUP_HELP}=await import('../install/setup-arguments.js');
       const parsed=setupArguments(args);
-      if(parsed.help)process.stdout.write(SETUP_HELP);else {const {setup}=await import('../install/setup.js');print(await setup(parsed.options));}
+      if(parsed.help)process.stdout.write(SETUP_HELP);else {const {setup}=await import('../install/setup.js');print(await setup({...parsed.options,repairLegacy:command==='update'}));}
       break;
     }
     case 'uninstall':{
@@ -76,9 +93,11 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
     case 'open':{
       const {openPartner}=await import('../hosts/launch.js');
       const {openTarget}=await import('./commands/open-command.js');
-      if(args.includes('--interrupt')&&args[0]!=='agy')throw new BridgeError('invalid_arguments','只有 open agy 支持 --interrupt。');
-      const target=await openTarget(await getHost(args[0]),args.slice(1).filter(arg=>arg!=='--interrupt'));
-      if(target)process.exitCode=await openPartner(await getHost(args[0]),{...target,interrupt:args.includes('--interrupt')});
+      const interrupt=args.includes('--interrupt');
+      if(interrupt&&args[0]!=='agy')throw new BridgeError('invalid_arguments','只有 open agy 支持 --interrupt。');
+      const openHost=await getHost(args[0]);
+      const target=await openTarget(openHost,args.slice(1).filter(arg=>arg!=='--interrupt'),interrupt);
+      if(target)process.exitCode=await openPartner(openHost,{...target,interrupt});
       break;
     }
     case 'adopt':
@@ -89,7 +108,7 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
     }
     case 'retire':{
       const {brokerCall}=await import('../ipc/ipc.js');
-      if(args.length!==2||args[0]!=='--member'||!args[1])throw new BridgeError('invalid_arguments','用法：agybridge retire --member <已解除配对的托管成员ID>；重新核验并回收该成员的自有后台。');
+      if(args.length!==2||args[0]!=='--member'||!args[1])throw new BridgeError('invalid_arguments','用法：agybridge retire --member <已解除配对的托管成员 ID>；重新核验并回收该成员的自有后台。');
       print(await brokerCall('runtime.retire',{peer_id:args[1]},{mutation:true,timeout:30000}));
       break;
     }
@@ -98,7 +117,7 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
       const {formatGlobalStatus}=await import('../integration/mcp/presentation.js');
       const {bridgeHome}=await import('../shared/local-paths.js');
       const {inspectCodexRegistration}=await import('../hosts/codex/codex-registration.js');
-      const status={...await brokerCall('status'),codexRegistration:inspectCodexRegistration(bridgeHome())};
+      const status={...await brokerCall('status'),codexRegistration:await inspectCodexRegistration(bridgeHome())};
       if(args.includes('--json'))print(status);else process.stdout.write(formatGlobalStatus(status));
       break;
     }
@@ -153,7 +172,7 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
       const {restartArguments}=await import('../hosts/codex/codex-restart.js');
       const {restartCodexClient:restartCommand,readCodexRestartResult:restartResultCommand}=await import('../hosts/codex/codex-restart-client.js');
       if(args[0]==='codex'&&args[1]==='--result'){
-        if(args.length!==3||!args[2]||args[2].startsWith('-'))throw new BridgeError('invalid_arguments','用法：agybridge restart codex --result <请求ID>。');
+        if(args.length!==3||!args[2]||args[2].startsWith('-'))throw new BridgeError('invalid_arguments','用法：agybridge restart codex --result <请求 ID>。');
         process.stdout.write((await restartResultCommand(args[2])).text+'\n');
         break;
       }
@@ -207,6 +226,6 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
       print(removeWrapper({file}));
       break;
     }
-    default:process.stdout.write(HELP_BODY+'\n'+RECOVERY_HELP+'\n');
+    default:process.stdout.write(HELP_TEXT);
   }
 }

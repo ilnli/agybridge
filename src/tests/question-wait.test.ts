@@ -7,13 +7,14 @@ import {brokerCall,listenBroker} from '../ipc/ipc.js';
 import {ensureHome} from '../ipc/home.js';
 import {temporary} from './support/temporary.js';
 import {delay} from '../shared/time.js';
+import {CUSTODY_LIMIT_MS} from '../broker/custody-protocol.js';
 
 test('同一只读等待跨排空和断连重连，保留到期时间',async()=>{
   const expires_at=new Date(Date.now()+2000).toISOString();let calls=0,cutoff:number|undefined;
   const result=await waitForQuestion(async deadline=>{
     if(++calls===1)return{status:'pending',expires_at};
     if(calls===2)throw new BridgeError('handoff_retry','重连');
-    if(calls===3){assert.ok(deadline&&deadline-performance.now()<2000);cutoff=deadline;throw new BridgeError('disconnected','断开');}
+    if(calls===3){assert.ok(deadline&&deadline-performance.now()<=CUSTODY_LIMIT_MS);cutoff=deadline;throw new BridgeError('disconnected','断开');}
     assert.equal(deadline,cutoff);return{status:'answered',expires_at};
   });
   assert.equal(result.status,'answered');assert.equal(calls,4);

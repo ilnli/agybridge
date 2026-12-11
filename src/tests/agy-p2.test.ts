@@ -24,7 +24,7 @@ function put(file:string,text=''){
   writeFileSync(file,text);
 }
 
-test('AGY 只在自己的配置目录内发现会话，CLI 默认值与 IDE 的已有会话可并存',t=>{
+test('AGY 只在自己的配置目录内发现会话，CLI 默认值与 IDE 的已有会话可并存',async t=>{
   const home=temporary(t),cli=agyAppDataDir(home),ide=path.join(home,'antigravity'),legacy=path.join(home,'antigravity-ide');
   const custom=path.join(home,'custom'),roots=[cli,ide,legacy];
   assert.deepEqual(agyAppDataDirs(home,{ANTIGRAVITY_APP_DATA_DIR:custom}),[custom,...roots]);
@@ -44,7 +44,7 @@ test('AGY 只在自己的配置目录内发现会话，CLI 默认值与 IDE 的�
   put(path.join(cli,'conversations','chat.pb'));
   assert.equal(sessionEvidenceFile('agy',home,'chat'),undefined);
   const {a}=fixture(t);
-  assert.equal(restoreState({...a,sessionId:'chat',owner:'nxbridge'},home),'unverified');
+  assert.equal(await restoreState({...a,sessionId:'chat',owner:'nxbridge'},home),'unverified');
 });
 
 test('AGY 历史可使用独立 IDE 存储；已登记的存储消失时保留未知状态',async t=>{

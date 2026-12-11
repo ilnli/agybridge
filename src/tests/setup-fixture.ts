@@ -1,11 +1,13 @@
 import { VERSION } from '../version.js';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse, stringify } from 'smol-toml';
 import type { SetupServices } from '../install/setup.js';
+import {activeRuntime,fileHashes} from '../install/runtime-install.js';
 import { RpcClient } from '../ipc/rpc.js';
-import { CLI_PATH } from '../shared/package-location.js';
+import { CLI_PATH,PACKAGE_ROOT } from '../shared/package-location.js';
 import { readJson } from '../shared/files.js';
 import { temporary } from './support/temporary.js';
 
@@ -49,10 +51,24 @@ export function fixture(t:Parameters<typeof temporary>[0]){
         }catch(error){queueMicrotask(()=>rpc.receive({id:message.id,error:{code:'test',message:String(error)}}));}
       },()=>{});return rpc;
     },
-    broker:async()=>{throw Object.assign(Error('隔离 broker 不存在'),{code:'ENOENT'});},
+    broker:async(method,_params,options)=>{
+      if(method==='ping'&&options?.reserved)return{pid:process.pid,runtime:{generation:'fixture',buildId:activeRuntime(home)?.buildId,windowsIndependent:true}} as any;
+      throw Object.assign(Error('隔离 broker 不存在'),{code:'ENOENT'});
+    },
     backgroundPreflight:async()=>{},
   };
   return{directory,home,codex,agy,bin,cache,registry,calls,edits,services,fail:(value:string)=>fail=value,marketSource:(value:string)=>marketSource=value,retainCache:()=>retainCache=true,trust:(value:string|undefined)=>hookTrust=value};
 }
 
 export const autonomousNext:string[]=[];
+
+export function publishRevision(directory:string,name:string):string{
+  const source=path.join(directory,name);cpSync(path.join(PACKAGE_ROOT,'publish'),source,{recursive:true});
+  for(const file of ['agybridge.mjs','plugins/codex/hooks/hooks.json']){
+    const target=path.join(source,file);writeFileSync(target,readFileSync(target,'utf8')+'\n','utf8');
+  }
+  const filename=path.join(source,'publish.json'),manifest=readJson<any>(filename);
+  manifest.files=fileHashes(source,['publish.json']);
+  manifest.buildId=manifest.version+'-'+createHash('sha256').update(JSON.stringify({files:manifest.files,dependencies:manifest.dependencies})).digest('hex').slice(0,12);
+  writeFileSync(filename,JSON.stringify(manifest),'utf8');return source;
+}

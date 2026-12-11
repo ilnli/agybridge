@@ -4,11 +4,13 @@ import type { Endpoint, Peer, RetentionConfig } from '../types.js';
 import { liveProcess } from '../process/process.js';
 import { statement } from './sql-statements.js';
 import { forgetPeerRecovery } from '../broker/recovery/peer-recovery-state.js';
+import { familyRange, implicitPartnerMayHaveStarted, implicitPartnerReferences, pruneSettings, replacementMayHaveStarted, replacementReferences } from './settings.js';
 
 
 const terminal="('runtimeQueued','contextObserved','responded','refused','expired')";
+const referenceRange=familyRange('ref'),receiveRange=familyRange('receive');
 
-export function pruneHistory(db:DatabaseSync,policy:RetentionConfig,now:number,peers:Peer[],endpoints:Endpoint[]):void{
+export function pruneHistory(db:DatabaseSync,policy:RetentionConfig,now:number,peers:Peer[],endpoints:Endpoint[],retiringPeers?:string[]):void{
   const cutoff=now-policy.historyMaxAgeMs;
   db.prepare(                          embeddedSource("sql", `DELETE FROM questions WHERE status NOT IN ('pending','awaiting_user') AND
     (expires_at<? OR id NOT IN (SELECT id FROM questions WHERE status NOT IN ('pending','awaiting_user') ORDER BY expires_at DESC,rowid DESC LIMIT ?))`)).run(cutoff,policy.maxQuestions);
@@ -29,14 +31,14 @@ export function pruneHistory(db:DatabaseSync,policy:RetentionConfig,now:number,p
     WHERE id IN (SELECT id FROM retained_messages) AND in_reply_to IS NOT NULL AND in_reply_to NOT IN (SELECT id FROM retained_messages);
     DELETE FROM messages WHERE id NOT IN (SELECT id FROM retained_messages)`));
 
-  const protectedRefs=new Set(db.prepare(                          embeddedSource("sql", `SELECT 'ref:message:'||id AS key FROM protected_messages
+  const protectedRefs=new Set(statement(db,                          embeddedSource("sql", `SELECT 'ref:message:'||id AS key FROM protected_messages
     UNION SELECT s.key FROM settings s,json_each(CASE WHEN json_valid(s.value) THEN s.value ELSE '{}' END,'$.messages') j
-      WHERE s.key LIKE 'receive:%' AND EXISTS (SELECT 1 FROM messages m WHERE m.id=json_extract(j.value,'$.message_id')
-        AND m.id IN (SELECT id FROM protected_messages))`)).all().map(r=>r.key as string));
-  const refs=db.prepare(                          embeddedSource("sql", `SELECT key,updated_at,length(CAST(value AS BLOB)) AS bytes FROM settings WHERE key LIKE 'ref:%' OR key LIKE 'receive:%' ORDER BY updated_at DESC,rowid DESC`)).all();
+      WHERE s.key>=? AND s.key<? AND EXISTS (SELECT 1 FROM messages m WHERE m.id=CASE WHEN j.type='object' THEN json_extract(j.value,'$.message_id') END
+        AND m.id IN (SELECT id FROM protected_messages))`)).all(...receiveRange).map(r=>r.key as string));
+  const refs=statement(db,                          embeddedSource("sql", `SELECT key,updated_at,length(CAST(value AS BLOB)) AS bytes FROM settings WHERE (key>=? AND key<?) OR (key>=? AND key<?) ORDER BY updated_at DESC,rowid DESC`)).all(...referenceRange,...receiveRange);
   let count=0,bytes=0;
   for(const r of refs)if(protectedRefs.has(r.key as string)){count++;bytes+=Number(r.bytes);}
-  const remove=db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key=?`));
+  const remove=statement(db,                          embeddedSource("sql", `DELETE FROM settings WHERE key=?`));
   for(const r of refs){
     const key=r.key as string;if(protectedRefs.has(key))continue;
     const orphan=key.startsWith('ref:message:')&&!statement(db,'SELECT 1 FROM messages WHERE id=?').get(key.slice('ref:message:'.length));
@@ -51,50 +53,64 @@ export function pruneHistory(db:DatabaseSync,policy:RetentionConfig,now:number,p
   const referenced=new Set(db.prepare(                          embeddedSource("sql", `SELECT agy AS id FROM pairs UNION SELECT codex FROM pairs
     UNION SELECT sender FROM messages UNION SELECT recipient FROM messages
     UNION SELECT CASE WHEN json_valid(data) THEN json_extract(data,'$.from') END FROM questions UNION SELECT CASE WHEN json_valid(data) THEN json_extract(data,'$.to') END FROM questions`)).all().map(r=>r.id as string));
-  const retirements=db.prepare(                          embeddedSource("sql", `SELECT value FROM settings WHERE key='processRetirements'`)).get();
-  if(retirements)for(const id of Object.keys(JSON.parse(String(retirements.value))))referenced.add(id);
-  const dead=new Set(peers.filter(p=>p.enabled!==false&&p.updatedAt<idleCutoff&&!referenced.has(p.id)&&
-    !endpoints.some(e=>e.peerId===p.id&&e.active&&(e.pid?liveProcess(e.pid):p.state!=='offline'))).map(p=>p.id));
+  const byPeer=new Map(peers.map(peer=>[peer.id,peer])),bySession=new Map<string,Peer>();
+  for(const peer of peers)if(peer.sessionId&&!bySession.has(peer.sessionId))bySession.set(peer.sessionId,peer);
+  const active=new Map<string,Endpoint[]>(),last=new Map<string,Endpoint>(),livePids=new Map<number,boolean>();
+  const live=(pid:number)=>{let alive=livePids.get(pid);if(alive===undefined){alive=liveProcess(pid);livePids.set(pid,alive);}return alive;};
+  for(const endpoint of endpoints){
+    last.set(endpoint.peerId,endpoint);
+    if(endpoint.active){const list=active.get(endpoint.peerId)??[];list.push(endpoint);active.set(endpoint.peerId,list);}
+  }
+  const dead=new Set<string>();
+  const activeRetirements=retiringPeers??(()=>{
+    const raw=statement(db,                          embeddedSource("sql", `SELECT value FROM settings WHERE key='processRetirements'`)).get();
+    if(!raw)return[];
+    try{const parsed=JSON.parse(String(raw.value));return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?Object.keys(parsed):undefined;}
+    catch{return undefined;}
+  })();
+  if(activeRetirements){
+    for(const id of activeRetirements)referenced.add(id);
+    for(const {sourceId,reservation} of implicitPartnerReferences(db))if(implicitPartnerMayHaveStarted(reservation)){
+      referenced.add(sourceId);referenced.add(reservation.peerId);
+    }
+    for(const {claim} of replacementReferences(db))if(replacementMayHaveStarted(claim))referenced.add(claim.memberId);
+    for(const row of statement(db,'SELECT peer_id FROM endpoints WHERE NOT json_valid(data)').all())referenced.add(String(row.peer_id));
+    for(const peer of peers)if(peer.enabled!==false&&peer.updatedAt<idleCutoff&&!referenced.has(peer.id)&&
+      !active.get(peer.id)?.some(endpoint=>endpoint.pid?live(endpoint.pid):peer.state!=='offline'))dead.add(peer.id);
+  }
 
   for(const peer of peers)if(!dead.has(peer.id)){
+    if(peer.rootPeerId)dead.delete(peer.rootPeerId);
     let parent=peer.parentId;const seen=new Set<string>();
-    while(parent&&!seen.has(parent)){seen.add(parent);const root=peers.find(p=>p.id===parent||p.sessionId===parent);if(!root)break;dead.delete(root.id);parent=root.parentId;}
+    while(parent&&!seen.has(parent)){seen.add(parent);const root=byPeer.get(parent)??bySession.get(parent);if(!root)break;dead.delete(root.id);parent=root.parentId;}
   }
   for(const peer of peers)if(dead.has(peer.id)){
     forgetPeerRecovery(db,peer.id);
     statement(db,'DELETE FROM endpoints WHERE peer_id=?').run(peer.id);
     statement(db,'DELETE FROM peers WHERE id=?').run(peer.id);
-    statement(db,"DELETE FROM settings WHERE key LIKE ? OR key LIKE ?").run('ref:agent:'+peer.id+':%','receive:'+peer.id+':%');
-    statement(db,'DELETE FROM settings WHERE key IN (?,?,?,?,?,?,?)').run('communicationTips:'+peer.id,'communicationTurn:'+peer.id,'syncTip:'+peer.id,'idleNotice:'+peer.id,'integration:'+peer.id,'pairIssues:'+peer.id,'replyContract:'+peer.id);
-    statement(db,'DELETE FROM settings WHERE key=?').run('cooperation:'+peer.id);
-    statement(db,'DELETE FROM settings WHERE key IN (?,?,?)').run('cooperationUnpaired:'+peer.id,'codexTranscript:'+peer.id,'codexRecoveryFence:'+peer.id);
-    statement(db,'DELETE FROM settings WHERE key IN (?,?)').run('checkpoint:'+peer.id,'recoveryRevision:'+peer.id);
-    statement(db,'DELETE FROM settings WHERE key=?').run('codexWake:'+peer.id);
-    statement(db,'DELETE FROM settings WHERE key IN (?,?,?,?,?,?)').run('turnEndFact:'+peer.id,'turnEndIntervention:'+peer.id,'turnEndStop:'+peer.id,'turnEndOrigins:'+peer.id,'turnEndForeground:'+peer.id,'completionWakeBudget:'+peer.id);
   }
   for(const ep of endpoints){
     if(dead.has(ep.peerId)||ep.seenAt>=idleCutoff)continue;
-    const last=endpoints.filter(e=>e.peerId===ep.peerId).at(-1);
-    if(ep!==last&&(!ep.active||(ep.pid&&!liveProcess(ep.pid))))statement(db,'DELETE FROM endpoints WHERE peer_id=? AND epoch=?').run(ep.peerId,ep.epoch);
+    if(ep!==last.get(ep.peerId)&&(!ep.active||(ep.pid&&!live(ep.pid))))statement(db,'DELETE FROM endpoints WHERE peer_id=? AND epoch=?').run(ep.peerId,ep.epoch);
   }
-  db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key LIKE 'hookContext:%' AND updated_at<?
-    AND NOT EXISTS (SELECT 1 FROM peers WHERE session_id=json_extract(settings.value,'$'))`)).run(idleCutoff);
-  const foregroundEnds=new Set(endpoints.filter(ep=>ep.active&&!dead.has(ep.peerId)).flatMap(ep=>{const peer=peers.find(p=>p.id===ep.peerId);return peer?.sessionId?['codexForegroundEnd:'+ep.address+'|'+peer.sessionId]:[];}));
-  for(const row of db.prepare(                          embeddedSource("sql", `SELECT key,value FROM settings WHERE key LIKE 'codexForegroundEnd:%'`)).all())if(row.value==='null'||!foregroundEnds.has(String(row.key)))statement(db,'DELETE FROM settings WHERE key=?').run(String(row.key));
-  db.prepare(                          embeddedSource("sql", `DELETE FROM events WHERE created_at<? OR seq NOT IN (SELECT seq FROM events ORDER BY seq DESC LIMIT ?)`)).run(now-policy.eventMaxAgeMs,policy.maxEvents);
+  const foregroundEnds=new Set<string>(),nativeGenerations=new Set<string>(),endpointAddresses=new Set<string>();
+  for(const ep of endpoints){
+    const peer=byPeer.get(ep.peerId);if(!peer||dead.has(ep.peerId))continue;
+    if(ep.active&&peer.sessionId)foregroundEnds.add(ep.address+'|'+peer.sessionId);
+    if(ep.active||ep===last.get(ep.peerId)){
+      endpointAddresses.add(ep.address);
+      if(ep.pid&&ep.procStart)nativeGenerations.add(JSON.stringify([ep.pid,ep.procStart]));
+    }
+  }
+  pruneSettings(db,{now,cutoff,idleCutoff,foregroundEnds,nativeGenerations,endpointAddresses});
+  statement(db,                          embeddedSource("sql", `DELETE FROM events WHERE created_at<? OR seq NOT IN (SELECT seq FROM events ORDER BY seq DESC LIMIT ?)`)).run(now-policy.eventMaxAgeMs,policy.maxEvents);
 
   db.exec(                          embeddedSource("sql", `UPDATE events SET data=json_remove(data,'$.health.fingerprint') WHERE seq IN
-    (SELECT seq FROM events WHERE type='health.alert' AND json_type(data,'$.health.fingerprint') IS NOT NULL ORDER BY seq LIMIT 8)`));
-  db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key LIKE 'turnHealthDelivery:%' AND updated_at<? AND NOT EXISTS (SELECT 1 FROM pairs WHERE archived=0 AND settings.key LIKE 'turnHealthDelivery:'||pairs.id||':%')`)).run(cutoff);
-  db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key LIKE 'codexFinalForward:%' OR key LIKE 'codexFinalForwardStreak:%'`)).run();
-  db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key LIKE 'codexMcpCleanup:%' AND json_valid(value)
-    AND NOT EXISTS (SELECT 1 FROM peers WHERE settings.key='codexMcpCleanup:'||peers.id AND peers.session_id=json_extract(settings.value,'$.sessionId'))`)).run();
-  db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key LIKE 'communicationTip:message:%' AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.id=substr(settings.key,length('communicationTip:message:')+1) AND settings.key='communicationTip:message:'||messages.id)`)).run();
-  db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key LIKE 'syncTip:message:%' AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.id=substr(settings.key,length('syncTip:message:')+1) AND settings.key='syncTip:message:'||messages.id)`)).run();
-  db.prepare(                          embeddedSource("sql", `DELETE FROM context_notices WHERE json_extract(data,'$.at')<? OR id NOT IN (SELECT id FROM context_notices ORDER BY rowid DESC LIMIT ?)`)).run(cutoff,policy.maxEvents);
-  db.prepare(                          embeddedSource("sql", `DELETE FROM session_lineage WHERE peer_id NOT IN (SELECT agy FROM pairs WHERE archived=0 UNION SELECT codex FROM pairs WHERE archived=0)
-    AND epoch NOT IN (SELECT json_extract(data,'$.epoch') FROM window_bindings WHERE active=1)
+    (SELECT seq FROM events WHERE type='health.alert' AND CASE WHEN json_valid(data) THEN json_type(data,'$.health.fingerprint') IS NOT NULL END ORDER BY seq LIMIT 8)`));
+  statement(db,                          embeddedSource("sql", `DELETE FROM context_notices WHERE CASE WHEN json_valid(data) THEN json_extract(data,'$.at')<? END OR id NOT IN (SELECT id FROM context_notices ORDER BY rowid DESC LIMIT ?)`)).run(cutoff,policy.maxEvents);
+  statement(db,                          embeddedSource("sql", `DELETE FROM session_lineage WHERE peer_id NOT IN (SELECT agy FROM pairs WHERE archived=0 UNION SELECT codex FROM pairs WHERE archived=0)
+    AND NOT EXISTS (SELECT 1 FROM window_bindings WHERE active=1 AND peer_id=session_lineage.peer_id
+      AND session_lineage.epoch=CASE WHEN json_valid(data) THEN json_extract(data,'$.epoch') END)
     AND (observed_at<? OR rowid NOT IN (SELECT rowid FROM session_lineage ORDER BY observed_at DESC,rowid DESC LIMIT ?))`)).run(cutoff,policy.maxReferences);
-  db.prepare(                          embeddedSource("sql", `DELETE FROM window_bindings WHERE active=0 AND json_extract(data,'$.observedAt')<?`)).run(idleCutoff);
-  db.prepare(                          embeddedSource("sql", `DELETE FROM settings WHERE key LIKE 'codexRecovery:%' AND updated_at<?`)).run(cutoff);
+  statement(db,                          embeddedSource("sql", `DELETE FROM window_bindings WHERE active=0 AND CASE WHEN json_valid(data) THEN json_extract(data,'$.observedAt')<? END`)).run(idleCutoff);
 }
