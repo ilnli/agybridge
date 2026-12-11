@@ -1,15 +1,16 @@
 # agybridge
 
-让同一台电脑上的 **Antigravity CLI (`agy`)** 和 **Codex CLI (`codex`)** 互相发消息、平等异步协作。
+让同一台电脑上的 **Antigravity (`agy` CLI / 2.0 桌面端 / IDE)** 和 **Codex (CLI / ChatGPT 桌面端 / VS Code 扩展)** 互相发消息、平等异步协作。
 
 你照常跟其中一边说要做什么，两边会按各自擅长的方向自动商量分工、并行推进、互相审查把关，不用你在两个终端窗口之间来回复制转述。两边仍然是各自的官方 CLI，使用各自的登录态、模型服务、上下文与权限边界；`agybridge` 只在本机传递消息与维护协调状态，不调用任何外部模型，也不把内容发往别处。
 
 ## 它能做什么
 
 - **平等搭档、取长补短**：AGY 擅长交互规划、跨模块综合分析、前端/UI 与多代理编排；Codex 擅长纵深后端工程、系统级调试、严密验证与安全审查。双方作为对等同事异步配合，绝不把一方降级成另一方的无状态子代理。
+- **支持命令行与桌面端 MCP / Hooks 接入**：在 **Antigravity CLI (`agy`)**、**Antigravity 2.0 桌面端 / Antigravity IDE**，以及 **Codex CLI**、**ChatGPT / Codex 桌面端**、**VS Code Codex 扩展** 中均可通过已安装的插件与 MCP / Hooks 完成配对、收发信与多窗口/多标签隔离（`agybridge open` 前台接管仍面向 CLI 会话）。
 - **前台自动唤醒 + 双向后台托管**：
   - 在 **AGY 前台窗口**发信后通过 `codex.wait_partner` 在后台挂起监听，Codex 完成任务回信时**自动唤醒空闲中的 AGY 窗口并注入完整回复**，无需轮询。
-  - 同目录没有对方窗口时自动按需拉起后台搭档（后台专用 Codex App Server，或基于 **`agy acp --stdio`** 的后台 AGY 会话），严格遵循源会话权限边界（非 `bypass` 会话遇到审批自动转 `needsHuman`），需要人工查看或介入时随时用 `agybridge open codex` 或 `agybridge open agy` 在前台打开原会话；同时兼容 Antigravity CLI 与 Antigravity 2.0 IDE 会话存储目录。
+  - 同目录没有对方窗口时自动按需拉起后台搭档（后台专用 Codex App Server，或基于 **`agy acp --stdio`** 的后台 AGY 会话），严格遵循源会话权限边界（非 `bypass` 会话遇到审批自动转 `needsHuman`），需要人工查看或介入时随时用 `agybridge open codex` 或 `agybridge open agy` 在前台 CLI 打开原会话；同时兼容 Antigravity CLI、Antigravity 2.0 App 与 Antigravity IDE 会话存储目录。
 - **AGY Orchestrator 双阶段编排 + Codex 原生子代理协作**：
   - 针对 AGY Orchestrator（Plan + Execute 双阶段模式）提供 `collaboration.orchestrator_mode = "dual" | "single"` 两种可配置模式：默认 `dual` 为同一 AGY 会话按需维护独立的 **只读 `plan` Codex**（默认 `gpt-6.2-astra` `xhigh` + 原生 `read-only` 沙箱）与 **`execute` Codex**（默认 `gpt-6.2-sol` `xhigh`），并通过只读工具 `codex.consult_partner`、`exit_plan_mode` 守卫与跨槽位 `nxref:msg:<id>` 实现规划到执行的零拷贝交接；`single` 则复用单个 Codex 搭档（保留 Prompt Cache）并附带 `agy_phase` 只读规划信封。
   - 托管后台 Codex 默认开启原生多代理开关（`collaboration.codex_subagents = "enabled"`），允许主 Codex 在不改动 1:1 桥接拓扑的前提下通过 `spawn_agent` 并行拉起内部子代理分担独立切片。

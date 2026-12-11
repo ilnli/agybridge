@@ -1,5 +1,5 @@
 import type { Store } from '../../storage/store.js';
-import { codexIsAppServer, processIdentity, probeProcesses } from '../../process/process.js';
+import { classifyAgyProcess, codexIsAppServer, isCodexProcess, processIdentity, probeProcesses } from '../../process/process.js';
 import { normalizedHome, registrationWindow, windowKey } from '../../integration/hooks/session-bindings.js';
 import { BridgeError, describeError } from '../../shared/errors.js';
 import { type BridgeConfig, type Endpoint, type Peer, type RegisterInput } from '../../types.js';
@@ -65,8 +65,7 @@ export class WindowRecovery {
         const endpoint=endpoints[0]!,source=this.source(current);
         try{
           const identity=await processIdentity(endpoint.pid!);
-          const namePattern=peer.host==='agy'?'^(?:agy|antigravity(?:-cli)?)(?:\\.exe)?$':'^codex(?:\\.exe)?$';
-          if(identity.startedAt!==endpoint.procStart||!new RegExp(namePattern,'i').test(identity.name)||peer.host==='codex'&&await codexIsAppServer(identity))continue;
+          if(identity.startedAt!==endpoint.procStart||!(peer.host==='agy'?classifyAgyProcess(identity)!==undefined:isCodexProcess(identity))||peer.host==='codex'&&await codexIsAppServer(identity))continue;
           store.transaction(()=>{const latest=this.checkSource(source),binding=store.bindings.activate({host:latest.host,configHome:endpoint.configHome!,pid:identity.pid,procStart:identity.startedAt},latest.id,latest.sessionId!,'legacy verified window');store.saveEndpoint({...endpoint,bindingEpoch:binding.epoch});});
         }catch(error){store.event('context.backfill.unverified',{peerId:peer.id,error:describeError(error)});}
       }

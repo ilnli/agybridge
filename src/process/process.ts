@@ -193,14 +193,49 @@ export async function processCwd(identity:Pick<ProcessIdentity,'pid'|'startedAt'
   return undefined;
 }
 
-export async function agyProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false):Promise<{pid:number;procStart:string;acp:boolean;cwd?:string}>{
+function processBasename(value?:string):string{
+  if(!value)return'';
+  const normalized=value.replaceAll('\\','/');
+  return path.posix.basename(normalized);
+}
+export function classifyAgyProcess(proc:{name:string;image?:string;commandLine?:string},env:NodeJS.ProcessEnv=process.env):'cli'|'gui'|undefined{
+  const candidates=[proc.name,processBasename(proc.image)].map(value=>value.trim()).filter(Boolean);
+  if(candidates.some(name=>/^(?:agy|antigravity-cli)(?:\.exe)?$/i.test(name)))return'cli';
+  if(candidates.some(name=>/^(?:antigravity(?:\.app)?|antigravity[\s._-]+(?:app|ide|helper(?:\s*\([^)]*\))?))(?:\.exe)?$/i.test(name)))return'gui';
+  if(!candidates.some(name=>/^language_server(?:_(?:macos|darwin|linux|windows|win)(?:_(?:arm64|arm|x64|x86_64|amd64))?)?(?:\.exe)?$/i.test(name)))return undefined;
+  const agyEvidence=(typeof proc.image==='string'&&/antigravity|[\\/]\.gemini[\\/]/i.test(proc.image))
+    ||(typeof proc.commandLine==='string'&&/antigravity|[\\/]\.gemini[\\/]/i.test(proc.commandLine))
+    ||Boolean(env.ANTIGRAVITY_LS_ADDRESS?.trim()||env.ANTIGRAVITY_APP_DATA_DIR?.trim()||env.ANTIGRAVITY_CSRF_TOKEN?.trim());
+  return agyEvidence?'gui':undefined;
+}
+export function isCodexProcess(proc:{name:string;image?:string}):boolean{
+  const candidates=[proc.name,processBasename(proc.image)].map(value=>value.trim()).filter(Boolean);
+  return candidates.some(name=>/^codex(?:-(?:x86_64|aarch64|arm64|amd64)-[a-z0-9_-]+)?(?:\.exe)?$/i.test(name));
+}
+
+export async function agyProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false):Promise<{pid:number;procStart:string;acp:boolean;gui?:boolean;cwd?:string}>{
   const deadline=performance.now()+timeout;
   if(process.platform==='win32'){
     const found=await windowsRead(originPid,undefined,'agy',remainingTime(deadline,timeout),skipOrigin);
+    const kind=classifyAgyProcess({name:processBasename(found.launchImage||found.image),image:found.image,commandLine:found.commandLine},process.env);
+    if(kind==='gui')return{pid:found.pid,procStart:found.procStart,acp:false,gui:true};
     const args=windowsArguments(found.commandLine);return{pid:found.pid,procStart:found.procStart,acp:args.includes('acp')};
   }
-  const found=(await processAncestors(originPid,skipOrigin?11:10,remainingTime(deadline,timeout))).slice(skipOrigin?1:0).find(p=>/^agy(?:\.exe)?$/i.test(p.name));
-  if(!found)throw new BridgeError('agy_process_missing','无法确认是哪个 AGY 进程发起了这次调用。');
+  const ancestors=(await processAncestors(originPid,skipOrigin?11:10,remainingTime(deadline,timeout))).slice(skipOrigin?1:0);
+  let found:ProcessIdentity|undefined,kind:'cli'|'gui'|undefined;
+  for(const candidate of ancestors){
+    kind=classifyAgyProcess(candidate,process.env);
+    if(kind){found=candidate;break;}
+    const names=[candidate.name,processBasename(candidate.image)].map(value=>value.trim()).filter(Boolean);
+    if(names.some(name=>/^language_server(?:_(?:macos|darwin|linux|windows|win)(?:_(?:arm64|arm|x64|x86_64|amd64))?)?(?:\.exe)?$/i.test(name))){
+      try{
+        const args=await codexArguments(candidate,remainingTime(deadline,1500));
+        if(classifyAgyProcess({...candidate,commandLine:args.join(' ')},process.env)==='gui'){kind='gui';found=candidate;break;}
+      }catch{}
+    }
+  }
+  if(!found||!kind)throw new BridgeError('agy_process_missing','无法确认是哪个 AGY 进程发起了这次调用。');
+  if(kind==='gui')return{pid:found.pid,procStart:found.startedAt,acp:false,gui:true};
   let acp=false;
   try{const args=await codexArguments(found,remainingTime(deadline,timeout));acp=args.includes('acp');}catch{}
   const cwd=await processCwd(found,remainingTime(deadline,1500)).catch(()=>undefined);
@@ -298,7 +333,7 @@ export function codexStartupArguments(args:string[]):{appServer:boolean;appServe
   if(appServer){
     const options=args.slice(commandIndex+1),delimiter=options.indexOf('--');
     const listeners=options.slice(0,delimiter===-1?options.length:delimiter)
-      .flatMap((arg,index,values)=>arg==='--listen'?[values[index+1]]:arg.startsWith('--listen=')?[arg.slice('--listen='.length)]:[]);
+      .flatMap((arg,index,values)=>arg==='--listen'?[values[index+1]]:arg.startsWith('--listen=')?[arg.slice('--listen='.length)]:arg==='--stdio'?['stdio://']:[]);
     return{appServer,...(listeners.length===1&&listeners[0]?{appServerListener:listeners[0]}:{})};
   }
   if(args[commandIndex]!=='resume'||args.includes('--fork'))return{appServer};
@@ -310,15 +345,26 @@ export function codexStartupArguments(args:string[]):{appServer:boolean;appServe
   }
   return{appServer};
 }
-export async function codexProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false): Promise<ReturnType<typeof codexStartupArguments>&{pid:number;procStart:string;managedDaemon:boolean}> {
+export function isCodexStdioAppServer(args:string[]):boolean{
+  const commandIndex=codexCommandIndex(args);
+  if(args[commandIndex]!=='app-server')return false;
+  if(args.includes('--managed-daemon')||['proxy','daemon'].includes(args[commandIndex+1]??''))return false;
+  const options=args.slice(commandIndex+1),delimiter=options.indexOf('--');
+  const subArgs=options.slice(0,delimiter===-1?options.length:delimiter);
+  const listeners=subArgs.flatMap((arg,index,values)=>arg==='--listen'?[values[index+1]]:arg.startsWith('--listen=')?[arg.slice('--listen='.length)]:arg==='--stdio'?['stdio://']:[]);
+  return listeners.every(value=>value==='stdio://');
+}
+export async function codexProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false): Promise<ReturnType<typeof codexStartupArguments>&{pid:number;procStart:string;managedDaemon:boolean;stdioAppServer?:boolean}> {
   const deadline=performance.now()+timeout;
   if(process.platform==='win32'){
     const found=await windowsRead(originPid,undefined,'codex',remainingTime(deadline,timeout),skipOrigin);
-    const args=windowsArguments(found.commandLine);return{pid:found.pid,procStart:found.procStart,...codexStartupArguments(args),managedDaemon:codexAppServerArguments(args)&&args.includes('--managed-daemon')};
+    const args=windowsArguments(found.commandLine),stdioAppServer=isCodexStdioAppServer(args);
+    return{pid:found.pid,procStart:found.procStart,...codexStartupArguments(args),managedDaemon:codexAppServerArguments(args)&&args.includes('--managed-daemon'),...(stdioAppServer?{stdioAppServer:true}:{})};
   }
-  const found = (await processAncestors(originPid, skipOrigin?11:10,remainingTime(deadline,timeout))).slice(skipOrigin?1:0).find(p => /^codex(?:\.exe)?$/i.test(p.name));
+  const found = (await processAncestors(originPid, skipOrigin?11:10,remainingTime(deadline,timeout))).slice(skipOrigin?1:0).find(p => isCodexProcess(p));
   if (!found) throw new BridgeError('codex_process_missing', '无法确认是哪个 Codex 进程发起了这次调用。');
-  const args=await codexArguments(found,remainingTime(deadline,timeout));return { pid: found.pid, procStart: found.startedAt,...codexStartupArguments(args),managedDaemon:codexAppServerArguments(args)&&args.includes('--managed-daemon') };
+  const args=await codexArguments(found,remainingTime(deadline,timeout)),stdioAppServer=isCodexStdioAppServer(args);
+  return { pid: found.pid, procStart: found.startedAt,...codexStartupArguments(args),managedDaemon:codexAppServerArguments(args)&&args.includes('--managed-daemon'),...(stdioAppServer?{stdioAppServer:true}:{}) };
 }
 
 const ancestryDiagnostics:{native:number;proc:number;ps:number;unknown:number;last?:{source:string;reason:string;durationMs:number}}={native:0,proc:0,ps:0,unknown:0};

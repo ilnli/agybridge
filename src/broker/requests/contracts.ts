@@ -14,6 +14,7 @@ export const nativeSessionSchema=z.object({
   transcriptPathFallback:z.boolean().optional(),
   artifactsDir:text.optional(),
   interactive:z.boolean().optional(),
+  surface:z.enum(['cli','gui']).optional(),
 }).strict();
 
 const nativePermissionSchema=z.object({

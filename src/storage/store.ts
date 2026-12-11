@@ -210,7 +210,7 @@ export class Store {
   private registerContext(input:RegisterInput,reopen?:{peerId:string;previousKey:string},adoptId?:string):Peer {
     const window=registrationWindow(input),binding=window?this.bindings.get(windowKey(window)):undefined;
     if(input.expectedBinding){
-      const expected=this.bindings.get(input.expectedBinding.key),native=window??registrationWindow({...input,kind:'root'});
+      const expected=this.bindings.get(input.expectedBinding.key),native=window??registrationWindow({...input,kind:'root',...(input.kind==='subagent'&&input.parentId?{sessionId:input.parentId}:{})});
       const parent=input.kind==='subagent'&&input.parentId!==undefined?this.peersForSession(input.host,input.parentId).find(p=>p.id===expected?.peerId||p.rootBinding?.key===expected?.key&&p.rootBinding?.epoch===expected?.epoch):undefined;
       if(!expected?.active||expected.host!==input.host||expected.epoch!==input.expectedBinding.epoch||!native||expected.key!==windowKey(native)||(input.kind==='subagent'?!parent:expected.sessionId!==input.sessionId))throw new BridgeError('stale_context','原操作所属上下文已经改变。');
     }
@@ -233,7 +233,9 @@ export class Store {
     }
     if(!previous){
       const matches=this.peersForSession(input.host,input.sessionId).filter(p=>{
+        const gui=input.endpoint.nativeSession?.surface==='gui';
         const appServer=input.endpoint.processKind==='app-server',matchAddress=input.endpoint.mode==='app-server';
+        if(gui)return this.endpoints(p.id).some(e=>e.active&&e.pid===input.endpoint.pid&&e.procStart===input.endpoint.procStart&&(!e.nativeSession?.surface||e.nativeSession.surface==='gui'));
         if(!appServer&&!matchAddress)return true;
         if(appServer&&this.bindings.current(p.id))return false;
         const endpoints=this.endpoints(p.id);
@@ -245,15 +247,19 @@ export class Store {
     }
     if(binding?.active&&binding.sessionId!==input.sessionId&&this.bindings.known(binding.peerId,input.sessionId)&&!input.contextStart)throw new BridgeError('stale_context','旧对话调用已经失效，请从当前原生对话重试。');
     const firstEndpoint=previous?.owner==='nxbridge'&&!this.endpoints(previous.id).length;
-    const peer:Peer={...previous,id:previous?.id ?? randomUUID(),host:input.host,sessionId:input.sessionId,cwd:input.cwdFallback&&previous?.cwd?previous.cwd:input.cwd,name:input.name ?? previous?.name ?? input.host,kind:input.kind ?? previous?.kind ?? 'root',parentId:input.parentId ?? previous?.parentId ?? null,owner:previous?.owner ?? 'user',state:reopen?'ready':previous?.state==='paused'?'paused':input.state ?? (previous?.state==='offline'||firstEndpoint?'ready':previous?.state) ?? 'ready',permission:input.permission&&input.permission!=='unknown'?input.permission:previous?.permission??'unknown',...runtimeProfile(previous??{},input),updatedAt:Date.now()};
+    const peer:Peer={...previous,id:previous?.id ?? randomUUID(),host:input.host,sessionId:input.sessionId,cwd:input.cwdFallback&&previous?.cwd?previous.cwd:input.cwd,name:input.name ?? previous?.name ?? input.host,kind:input.kind&&input.kind!=='unknown'?input.kind:previous?.kind??input.kind??'root',parentId:input.parentId ?? previous?.parentId ?? null,owner:previous?.owner ?? 'user',state:reopen?'ready':previous?.state==='paused'?'paused':input.state ?? (previous?.state==='offline'||firstEndpoint?'ready':previous?.state) ?? 'ready',permission:input.permission&&input.permission!=='unknown'?input.permission:previous?.permission??'unknown',...runtimeProfile(previous??{},input),updatedAt:Date.now()};
     if(peer.kind==='subagent'&&peer.parentId){
-      const native=registrationWindow({...input,kind:'root'}),root=native?this.bindings.get(windowKey(native)):undefined;
+      const native=registrationWindow({...input,kind:'root',sessionId:peer.parentId}),root=native?this.bindings.get(windowKey(native)):undefined;
       const parents=this.peersForSession(input.host,peer.parentId).filter(p=>root?p.id===root.peerId||p.rootBinding?.key===root.key:this.endpoints(p.id).some(e=>e.address===input.endpoint.address));
       if(parents.length===1){const parent=parents[0]!,origin=parent.rootBinding??this.bindings.current(parent.id);peer.rootPeerId=parent.rootPeerId??parent.id;if(origin)peer.rootBinding={key:origin.key,epoch:origin.epoch};}
     }
     delete peer.launchFailure;
     this.savePeer(peer);
     let current=binding;
+    if(!current&&!window&&previous?.sessionId===input.sessionId&&input.endpoint.nativeSession?.surface==='gui'){
+      const inherited=this.bindings.current(previous.id);
+      if(inherited?.active&&!inherited.transitioning&&inherited.sessionId===input.sessionId&&inherited.pid===input.endpoint.pid&&inherited.procStart===input.endpoint.procStart)current=inherited;
+    }
     if(window){
       if(!binding?.active||binding.sessionId!==input.sessionId){
 

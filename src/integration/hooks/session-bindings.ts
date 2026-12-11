@@ -29,6 +29,7 @@ export function hookContextMatches(key:string,sessionId:string,native:Pick<Windo
 export function registrationWindow(input: RegisterInput): WindowIdentity | undefined {
   const e = input.endpoint;
   if(e.daemon&&input.kind!=='subagent'&&input.kind!=='unknown'&&e.pid&&e.procStart&&e.configHome)return{host:input.host,configHome:normalizedHome(e.configHome),pid:e.pid,procStart:e.procStart,threadId:e.daemon.rootSessionId??input.sessionId};
+  if(e.nativeSession?.surface==='gui'&&input.kind!=='subagent'&&input.kind!=='unknown'&&e.mode!=='app-server'&&e.mode!=='agy-acp'&&e.pid&&e.procStart&&e.configHome)return{host:input.host,configHome:normalizedHome(e.configHome),pid:e.pid,procStart:e.procStart,threadId:input.sessionId};
   if (input.kind === 'subagent' || input.kind === 'unknown' || e.mode === 'app-server' || e.mode === 'agy-acp' || e.processKind==='app-server' || !e.pid || !e.procStart || !e.configHome) return undefined;
   return { host: input.host, configHome: normalizedHome(e.configHome), pid: e.pid, procStart: e.procStart };
 }

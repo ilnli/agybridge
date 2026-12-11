@@ -164,13 +164,46 @@ public static class NxHookIdentity {
   return image.ToString();
  }
                                                     
+ static bool IsCodexTargetBinary(string name) {
+  string stem=name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)?name.Substring(0,name.Length-4):name;
+  foreach(string prefix in new string[]{"codex-x86_64-","codex-aarch64-","codex-arm64-","codex-amd64-"}){
+   if(!stem.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)||stem.Length<=prefix.Length)continue;
+   bool valid=true;
+   for(int i=prefix.Length;i<stem.Length;i++){char c=stem[i];if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-')){valid=false;break;}}
+   if(valid)return true;
+  }
+  return false;
+ }
+ static bool IsLanguageServerName(string name) {
+  string stem=name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)?name.Substring(0,name.Length-4):name;
+  return String.Equals(stem,"language_server",StringComparison.OrdinalIgnoreCase)||stem.StartsWith("language_server_",StringComparison.OrdinalIgnoreCase);
+ }
+ static bool HasAgyEvidence(string value) {
+  return value.IndexOf("antigravity",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("\\\\.gemini\\\\",StringComparison.OrdinalIgnoreCase)>=0||value.IndexOf("/.gemini/",StringComparison.OrdinalIgnoreCase)>=0;
+ }
+ static bool IsAgyGuiImage(string image,string name) {
+  string stem=name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)?name.Substring(0,name.Length-4):name;
+  if(String.Equals(stem,"antigravity",StringComparison.OrdinalIgnoreCase)||String.Equals(stem,"antigravity-cli",StringComparison.OrdinalIgnoreCase))return true;
+  if(stem.Length>"antigravity".Length&&stem.StartsWith("antigravity",StringComparison.OrdinalIgnoreCase)){
+   char sep=stem["antigravity".Length];
+   if(sep==' '||sep=='.'||sep=='_'||sep=='-'){
+    string rest=stem.Substring("antigravity".Length+1);
+    if(String.Equals(rest,"app",StringComparison.OrdinalIgnoreCase)||String.Equals(rest,"ide",StringComparison.OrdinalIgnoreCase)||rest.StartsWith("helper",StringComparison.OrdinalIgnoreCase))return true;
+   }
+  }
+  return IsLanguageServerName(name)&&HasAgyEvidence(image);
+ }
  static string HostImage(string image,string host) {
   string name=ImageName(image),official=host+".exe",prefix=official+".old.";
   if(String.Equals(name,official,StringComparison.OrdinalIgnoreCase))return image;
-  if(!name.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)||name.Length==prefix.Length)return null;
-  for(int i=prefix.Length;i<name.Length;i++)if(name[i]<'0'||name[i]>'9')return null;
-  string current=image.Substring(0,image.Length-name.Length)+official;
-  return current;
+  if(name.StartsWith(prefix,StringComparison.OrdinalIgnoreCase)&&name.Length>prefix.Length){
+   bool digits=true;
+   for(int i=prefix.Length;i<name.Length;i++)if(name[i]<'0'||name[i]>'9'){digits=false;break;}
+   if(digits)return image.Substring(0,image.Length-name.Length)+official;
+  }
+  if(host=="codex"&&IsCodexTargetBinary(name))return image;
+  if(host=="agy"&&IsAgyGuiImage(image,name))return image;
+  return null;
  }
  static string LaunchImage(string image) {
   foreach(string host in new string[]{"agy","codex"}){string candidate=HostImage(image,host);if(candidate!=null)return candidate;}
@@ -371,9 +404,14 @@ public static class NxHookIdentity {
     Basic info;int returned;long created,exited,kernel,user;
     if(NtQueryInformationProcess(handle,0,out info,Marshal.SizeOf(typeof(Basic)),out returned)!=0||info.pid.ToUInt64()!=pid||info.parent.ToUInt64()>Int32.MaxValue)throw new InvalidOperationException("native ancestor information unavailable");
     if(!GetProcessTimes(handle,out created,out exited,out kernel,out user)||created>childCreated||WaitForSingleObject(handle,0)!=258)throw new InvalidOperationException("native ancestor generation changed");
-    string image=Image(handle),launch=exact?LaunchImage(image):hook&&depth==0?null:HostImage(image,host);
+    string image=Image(handle),launch=exact?LaunchImage(image):hook&&depth==0?null:HostImage(image,host),command=null;
+    if(launch==null&&!(hook&&depth==0)&&host=="agy"&&IsLanguageServerName(ImageName(image))){
+     command=Command(handle);
+     if(HasAgyEvidence(command))launch=image;
+    }
     if(launch!=null) {
-     string command=Command(handle);foreach(IntPtr ancestor in handles)if(WaitForSingleObject(ancestor,0)!=258)throw new InvalidOperationException("native ancestor exited during query");
+     if(command==null)command=Command(handle);
+     foreach(IntPtr ancestor in handles)if(WaitForSingleObject(ancestor,0)!=258)throw new InvalidOperationException("native ancestor exited during query");
      Console.Write("{\\"pid\\":"+pid+",\\"parentPid\\":"+info.parent.ToUInt64()+",\\"image\\":"+Json(image)+",\\"launchImage\\":"+Json(launch)+",\\"procStart\\":"+Json(created.ToString())+",\\"procStartTicks\\":"+Json((DateTime.FromFileTime(created).Ticks/10*10).ToString())+",\\"commandLine\\":"+Json(command)+"}");return 0;
     }
     childCreated=created;pid=(uint)info.parent.ToUInt64();

@@ -91,7 +91,7 @@ export async function hook(host:Host,input:any,provided:(ack:()=>Promise<void>)=
     }
     if(!isSubagent&&(!actor||!actor.binding)&&sessionId){
       try{
-        const current=await brokerCall<{binding?:Actor['binding']}>('context.lookup',{host:'agy',configHome,pid:runtime.pid,procStart:runtime.procStart,session_id:sessionId,boundary_started_at:startedAt},{start:false,timeout:2000});
+        const current=await brokerCall<{binding?:Actor['binding']}>('context.lookup',{host:'agy',configHome,pid:runtime.pid,procStart:runtime.procStart,session_id:sessionId,...(runtime.gui?{threadId:sessionId}:{}),boundary_started_at:startedAt},{start:false,timeout:2000});
         if(current.binding)actor=actor?{...actor,binding:current.binding}:{host:'agy',sessionId,callId:randomUUID(),binding:current.binding};
       }catch(error){
         if(!['ENOENT','ECONNREFUSED','EPIPE','disconnected','broker_timeout','timeout','starting'].includes((error as {code?:string}).code??''))throw error;
@@ -164,10 +164,11 @@ export async function hook(host:Host,input:any,provided:(ack:()=>Promise<void>)=
     try{input.agent_path=codexAgentPath(sessionId,input.agent_id,input.agent_transcript_path,input.transcript_path);}
     catch(error){process.stderr.write('agybridge 子代理路径读取：'+describeError(error)+'\n');}
   }
+  const desktopAppServer=Boolean(runtime.stdioAppServer&&!process.env.AGYBRIDGE_OWNED_LAUNCH);
   try{
-  if((!runtime.appServer||runtime.managedDaemon)&&['SessionStart','UserPromptSubmit','PostToolUse'].includes(event)&&!input.agent_id&&!input.agent_transcript_path){
+  if((!runtime.appServer||runtime.managedDaemon||desktopAppServer)&&['SessionStart','UserPromptSubmit','PostToolUse'].includes(event)&&!input.agent_id&&!input.agent_transcript_path){
     const approval=input.permission_mode?{approval:codexHookApproval(input.permission_mode)}:{};
-    const registered=await brokerCall<{binding?:Actor['binding']}>('mcp.register',{host:'codex',sessionId,context_key:input.context_key,cwd:input.cwd??process.cwd(),name:'Codex',kind:'root',boundaryStartedAt:startedAt,contextStart:event==='SessionStart',contextReason:input.source==='resume'?'switch':input.source==='fork'?'fork':event==='SessionStart'&&input.source==='startup'?'reset':'unknown',permission:'unknown',endpoint:{mode:'embedded',address:'',epoch:`embedded:${runtime.pid}:${runtime.procStart}:${sessionId}`,pid:runtime.pid,procStart:runtime.procStart,configHome,codexPermission:approval,...(runtime.managedDaemon?{daemon:{address:'',...approval},processKind:'app-server'}:{})}},{start:event==='SessionStart',timeout:event==='SessionStart'?8000:2000});
+    const registered=await brokerCall<{binding?:Actor['binding']}>('mcp.register',{host:'codex',sessionId,context_key:input.context_key,cwd:input.cwd??process.cwd(),name:'Codex',kind:'root',boundaryStartedAt:startedAt,contextStart:event==='SessionStart',contextReason:input.source==='resume'?'switch':input.source==='fork'?'fork':event==='SessionStart'&&input.source==='startup'?'reset':'unknown',permission:'unknown',endpoint:{mode:'embedded',address:'',epoch:`embedded:${runtime.pid}:${runtime.procStart}:${sessionId}`,pid:runtime.pid,procStart:runtime.procStart,configHome,codexPermission:approval,...(runtime.managedDaemon?{daemon:{address:'',...approval},processKind:'app-server'}:desktopAppServer?{processKind:'app-server',nativeSession:{interactive:true,surface:'gui'}}:{})}},{start:event==='SessionStart',timeout:event==='SessionStart'?8000:2000});
     input.actor={host:'codex',sessionId,callId:randomUUID(),...(registered.binding?{binding:registered.binding}:{})};
   }
   }catch(error){
@@ -175,8 +176,8 @@ export async function hook(host:Host,input:any,provided:(ack:()=>Promise<void>)=
     if(!['ENOENT','ECONNREFUSED','EPIPE','disconnected','broker_timeout','timeout','starting','daemon_thread_ended','daemon_unavailable','daemon_identity_changed','unverified_parent'].includes((error as {code?:string}).code??''))throw error;
   }
   try{
-  if((!runtime.appServer||runtime.managedDaemon)&&!input.actor){
-    const current=await brokerCall<{binding?:Actor['binding']}>('context.lookup',{host:'codex',configHome,pid:runtime.pid,procStart:runtime.procStart,session_id:sessionId,...(runtime.managedDaemon?{threadId:sessionId}:{}),boundary_started_at:startedAt},{start:false,timeout:2000});
+  if((!runtime.appServer||runtime.managedDaemon||desktopAppServer)&&!input.actor){
+    const current=await brokerCall<{binding?:Actor['binding']}>('context.lookup',{host:'codex',configHome,pid:runtime.pid,procStart:runtime.procStart,session_id:sessionId,...(runtime.managedDaemon||desktopAppServer?{threadId:sessionId}:{}),boundary_started_at:startedAt},{start:false,timeout:2000});
     if(current.binding)input.actor={host:'codex',sessionId,callId:randomUUID(),binding:current.binding};
   }
   }catch(error){if(!['ENOENT','ECONNREFUSED','EPIPE','disconnected','broker_timeout','timeout','starting'].includes((error as {code?:string}).code??''))throw error;}

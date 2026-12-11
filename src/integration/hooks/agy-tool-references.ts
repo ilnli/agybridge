@@ -22,9 +22,6 @@ export function hasBareNxref(text:string):boolean{
 export function agyToolReferenceDecision(name:unknown,args:Record<string,unknown>|undefined,expand:((text:string)=>string)|string){
   const field=name==='invoke_subagent'?'Prompt':name==='send_message'?'Message':name==='run_workflow'?'Args':undefined;
   if(!field||!args)return {decision:'allow'};
-  const value=args[field];
-  if(field==='Args'?value===null||typeof value!=='object':typeof value!=='string')return {decision:'allow'};
-
   let changed=false,expandedBytes=0;
   const visit=(item:unknown):unknown=>{
     if(Array.isArray(item))return item.map(visit);
@@ -43,6 +40,14 @@ export function agyToolReferenceDecision(name:unknown,args:Record<string,unknown
     return text;
   };
   try{
+    if(name==='invoke_subagent'&&typeof args.Prompt!=='string'&&Array.isArray(args.Subagents)){
+      const subagents=args.Subagents.map(entry=>entry&&typeof entry==='object'&&!Array.isArray(entry)&&typeof (entry as Record<string,unknown>).Prompt==='string'
+        ?{...entry as Record<string,unknown>,Prompt:visit((entry as Record<string,unknown>).Prompt)}
+        :entry);
+      return changed?{decision:'allow',overwrite:{...args,Subagents:subagents}}:{decision:'allow'};
+    }
+    const value=args[field];
+    if(field==='Args'?value===null||typeof value!=='object':typeof value!=='string')return {decision:'allow'};
     const result=visit(value);
     return changed?{decision:'allow',overwrite:{...args,[field]:result}}:{decision:'allow'};
   }catch(error){

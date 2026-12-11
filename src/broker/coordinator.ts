@@ -1592,10 +1592,11 @@ export class Broker {
   }
   private disabledRegistration(input:RegisterInput):Peer|undefined{
     const native=input.endpoint.native??input.endpoint;
-    const exact=this.store.peers().filter(peer=>peer.host===input.host&&this.store.endpoints(peer.id).some(endpoint=>{const saved=endpoint.native??endpoint;return saved.pid===native.pid&&saved.procStart===native.procStart&&(!(endpoint.daemon||endpoint.processKind==='app-server'||endpoint.mode==='app-server'||endpoint.mode==='agy-acp')||peer.sessionId===input.sessionId||peer.sessionId===input.parentId);}));
+    const sharedOrApp=(endpoint:Endpoint)=>Boolean(endpoint.daemon||endpoint.processKind==='app-server'||endpoint.mode==='app-server'||endpoint.mode==='agy-acp'||endpoint.nativeSession?.surface==='gui');
+    const exact=this.store.peers().filter(peer=>peer.host===input.host&&this.store.endpoints(peer.id).some(endpoint=>{const saved=endpoint.native??endpoint;return saved.pid===native.pid&&saved.procStart===native.procStart&&(!sharedOrApp(endpoint)||peer.sessionId===input.sessionId||peer.sessionId===input.parentId);}));
     if(exact.some(peer=>this.enabled(peer.id)))return;
     const peer=this.store.peers().find(peer=>peer.host===input.host&&!this.enabled(peer.id)&&(peer.sessionId===input.sessionId||peer.sessionId===input.parentId||this.store.endpoints(peer.id).some(endpoint=>{
-      const saved=endpoint.native??endpoint;return !endpoint.daemon&&endpoint.mode!=='app-server'&&endpoint.mode!=='agy-acp'&&endpoint.processKind!=='app-server'&&saved.pid===input.endpoint.pid&&saved.procStart===input.endpoint.procStart;
+      const saved=endpoint.native??endpoint;return !sharedOrApp(endpoint)&&saved.pid===input.endpoint.pid&&saved.procStart===input.endpoint.procStart;
     })));
     if(!peer)return;const binding=this.store.bindings.current(peer.id);return{...peer,enabled:false,...(binding?{binding:{key:binding.key,epoch:binding.epoch}}:{})};
   }
@@ -3262,7 +3263,10 @@ export class Broker {
         await this.restoreOwnedCodexIngress(input,sameSession);
         if(input.host==='codex'&&input.endpoint.mode==='embedded'&&input.endpoint.processKind===undefined&&sameSession.some(p=>!this.store.bindings.current(p.id)&&this.store.endpoints(p.id).some(e=>{const native=e.native??e;return e.active&&e.mode==='app-server'&&native.pid===input.endpoint.pid&&native.procStart===input.endpoint.procStart&&native.pid&&native.procStart;})))input.endpoint.processKind='app-server';
         const window=registrationWindow(input),bound=window?this.store.bindings.get(windowKey(window)):undefined;
-        const matches=sameSession.filter(p=>input.endpoint.processKind!=='app-server'||!this.store.bindings.current(p.id)&&this.store.endpoints(p.id).some(e=>{const native=e.native??e;return native.pid===input.endpoint.pid&&native.procStart===input.endpoint.procStart;}));
+        const guiSurface=input.endpoint.nativeSession?.surface==='gui';
+        const matches=sameSession.filter(p=>guiSurface
+          ?this.store.endpoints(p.id).some(e=>{const native=e.native??e;return e.active&&native.pid===input.endpoint.pid&&native.procStart===input.endpoint.procStart&&(!e.nativeSession?.surface||e.nativeSession.surface==='gui');})
+          :input.endpoint.processKind!=='app-server'||!this.store.bindings.current(p.id)&&this.store.endpoints(p.id).some(e=>{const native=e.native??e;return native.pid===input.endpoint.pid&&native.procStart===input.endpoint.procStart;}));
         let existing=bound?.active?this.store.peer(bound.peerId):matches.length===1?matches[0]:undefined;
         if(!existing&&input.endpoint.processKind==='app-server'){
           const routes=sameSession.filter(p=>!this.store.bindings.current(p.id));
@@ -3852,7 +3856,9 @@ export class Broker {
     if(!path.isAbsolute(p.config_home)||process.platform==='win32'&&/^(?:\\\\|\/\/)/.test(p.config_home))throw new BridgeError('hook_identity_unavailable','此配置目录须由 hook 进程直接核验。');
     const rawEvent=p.input.hook_event_name??p.input.hookEventName,rawSessionId=p.input.session_id??p.input.conversationId??agy?.conversation_id;
     const event=z.string().parse(rawEvent),sessionId=z.string().min(1).parse(rawSessionId),home=this.home;
-    let input:any={...p.input,hook_event_name:event,session_id:sessionId,cwd:p.input.cwd??p.cwd,...(agy?.root_conversation_id&&!p.input.rootConversationId&&!p.input.root_conversation_id?{rootConversationId:agy.root_conversation_id}:{})};delete input.actor;delete input.context_key;delete input.agybridge_timing;delete input.nxbridge_timing;delete input.agybridge_rule_output_started_at;delete input.nxbridge_rule_output_started_at;
+    const rawInputCwd=typeof p.input.cwd==='string'&&p.input.cwd?p.input.cwd:undefined;
+    const hasAgyWorkspaces=host==='agy'&&Array.isArray(p.input.workspacePaths)&&p.input.workspacePaths.some((item:unknown)=>typeof item==='string'&&item.length>0);
+    let input:any={...p.input,hook_event_name:event,session_id:sessionId,cwd:rawInputCwd??(hasAgyWorkspaces?undefined:p.cwd),...(agy?.root_conversation_id&&!p.input.rootConversationId&&!p.input.root_conversation_id?{rootConversationId:agy.root_conversation_id}:{})};delete input.actor;delete input.context_key;delete input.agybridge_timing;delete input.nxbridge_timing;delete input.agybridge_rule_output_started_at;delete input.nxbridge_rule_output_started_at;
     const deadline=performance.now()+Math.max(1,(host==='codex'&&['SessionEnd','Interrupt'].includes(event)?2300:9000)-Math.max(0,Date.now()-p.started_at));
     const began=performance.now();
     const execution:HookExecution={home,configHome:p.config_home,startedAt:p.started_at,deadline,elapsedMs:p.elapsed_ms,call:async<T>(method:string,params:unknown)=>{remainingTime(deadline,2000);return await this.dispatchAdmitted(method,params) as T;}};
@@ -3898,6 +3904,9 @@ export class Broker {
     const isSubagent=Boolean(actor.via||peer?.kind==='subagent');
     const rootPeer=peer?this.store.peer(this.store.agyRootId(peer.id)):undefined;
 
+    const mcpToolMethod=toolName==='call_mcp_tool'&&typeof toolArgs?.ToolName==='string'?toolArgs.ToolName:toolName;
+    const isOurCodexMcpTool=Boolean(toolName&&(/^mcp_(?:agybridge_)?codex_/.test(toolName)||toolName==='call_mcp_tool'&&(toolArgs?.ServerName==='agybridge_codex'||toolArgs?.ServerName==='codex')&&typeof toolArgs?.ToolName==='string'));
+
     if(event==='PreToolUse'){
       if(!isSubagent&&rootPeer&&toolName==='exit_plan_mode'){
         if(this.totalAgyPendingCount(rootPeer)>0){
@@ -3922,9 +3931,9 @@ export class Broker {
           this.setAgyOrchestrator(rootPeer.id,{...rest,updatedAt:Date.now()});
         }
       }
-      if(toolName&&/^mcp_(?:agybridge_)?codex_/.test(toolName)){
+      if(isOurCodexMcpTool){
         const activeTurn=rootPeer?this.store.setting<string>('agyActiveTurn:'+rootPeer.id):undefined;
-        if(rootPeer&&!isSubagent&&!toolName.endsWith('wait_partner')&&!toolName.endsWith('receive_messages'))this.foregroundHealth.observe(rootPeer,'tool_start',activeTurn,toolId,true);
+        if(rootPeer&&!isSubagent&&mcpToolMethod&&!mcpToolMethod.endsWith('wait_partner')&&!mcpToolMethod.endsWith('receive_messages'))this.foregroundHealth.observe(rootPeer,'tool_start',activeTurn,toolId,true);
         return{decision:'allow'};
       }
       const decision=agyToolReferenceDecision(toolName,toolArgs,rootPeer&&!isSubagent&&['root','fork'].includes(rootPeer.kind)
@@ -3953,9 +3962,9 @@ export class Broker {
         this.setAgyOrchestrator(rootPeer.id,{active:true,phase,pendingTransition:phase,...(prev?.lastPrompt!==undefined?{lastPrompt:prev.lastPrompt}:{}),updatedAt:Date.now()});
       }
       if(rootPeer&&(toolName==='invoke_subagent'||toolName==='run_workflow'))this.clearAgySubagentSpawn(rootPeer.id,toolId);
-      if(rootPeer&&toolName&&/^mcp_(?:agybridge_)?codex_/.test(toolName)){
+      if(rootPeer&&isOurCodexMcpTool){
         const activeTurn=this.store.setting<string>('agyActiveTurn:'+rootPeer.id);
-        this.foregroundHealth.observe(rootPeer,'tool_end',activeTurn,toolId,!toolName.endsWith('receive_messages'),undefined,toolName);
+        this.foregroundHealth.observe(rootPeer,'tool_end',activeTurn,toolId,!mcpToolMethod?.endsWith('receive_messages'),undefined,mcpToolMethod);
       }
       return{};
     }

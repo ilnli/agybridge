@@ -26,7 +26,15 @@ import {readJson} from '../../shared/files.js';
 export interface DaemonDomain {configHome:string;pid:number;procStart:string;address:string}
 type Connection=DaemonDomain&{rpc:RpcClient;at:number;revision:number;threads:CodexThread[]};
 const parent=codexParent;
-const interactive=(thread:CodexThread)=>!thread.ephemeral&&!codexSubagent(thread)&&['cli','vscode'].includes(thread.source);
+export function isInteractiveCodexSource(source:unknown):boolean{
+  if(typeof source==='string')return ['cli','vscode','appServer'].includes(source);
+  if(source&&typeof source==='object'&&typeof (source as {custom?:unknown}).custom==='string'){
+    const custom=(source as {custom:string}).custom.trim();
+    return /^(?:desktop|chatgpt|codex|ide|gui|app)(?:$|[-_:\s])/i.test(custom);
+  }
+  return false;
+}
+const interactive=(thread:CodexThread)=>!thread.ephemeral&&!codexSubagent(thread)&&isInteractiveCodexSource(thread.source);
 const sameHome=(endpoint:Endpoint,home:string)=>!!endpoint.daemon&&!!endpoint.configHome&&normalizedHome(endpoint.configHome)===normalizedHome(home);
 const sameGeneration=(endpoint:Endpoint,domain:DaemonDomain)=>sameHome(endpoint,domain.configHome)&&endpoint.pid===domain.pid&&endpoint.procStart===domain.procStart;
 const wakeRoute=(endpoint:Endpoint)=>JSON.stringify([endpoint.epoch,endpoint.bindingEpoch,endpoint.address,endpoint.daemon?.address,endpoint.configHome?normalizedHome(endpoint.configHome):null,endpoint.pid,endpoint.procStart]);

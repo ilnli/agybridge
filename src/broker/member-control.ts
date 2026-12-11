@@ -16,7 +16,7 @@ export const MEMBER_CONTROL_TOOL={name:'set_enabled',description:'disable agybri
 
 export function writeMemberControls(home:string,store:Store):void{
   const records=store.peers().map(peer=>({peer,record:{peerId:peer.id,host:peer.host,sessionId:peer.sessionId,windows:store.endpoints(peer.id).flatMap(endpoint=>{
-    const native=endpoint.native??endpoint;return native.pid&&native.procStart?[{pid:native.pid,procStart:native.procStart,...(endpoint.configHome?{configHome:endpoint.configHome}:{}),threadScoped:!!endpoint.daemon||endpoint.mode==='app-server'||endpoint.processKind==='app-server'}]:[];
+    const native=endpoint.native??endpoint;return native.pid&&native.procStart?[{pid:native.pid,procStart:native.procStart,...(endpoint.configHome?{configHome:endpoint.configHome}:{}),threadScoped:!!endpoint.daemon||endpoint.mode==='app-server'||endpoint.processKind==='app-server'||endpoint.nativeSession?.surface==='gui'}]:[];
   })}}));
   const members=records.filter(({peer})=>!memberEnabled(store,peer)).map(({record})=>record),active=records.filter(({peer})=>memberEnabled(store,peer)&&members.some(member=>member.host===peer.host&&member.sessionId===peer.sessionId)).map(({record})=>record);
   const value={members,active};if(existsSync(filename(home))&&JSON.stringify(readJson(filename(home)))===JSON.stringify(value))return;

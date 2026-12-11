@@ -76,7 +76,7 @@ export interface Peer {
 
 export interface CodexPermissionEvidence {sandbox?:string;approval?:PermissionClass;autoReview?:boolean}
 export interface Endpoint {
-  nativeSession?:{transcriptPath?:string;transcriptPathFallback?:boolean;interactive?:boolean;artifactsDir?:string};
+  nativeSession?:{transcriptPath?:string;transcriptPathFallback?:boolean;interactive?:boolean;artifactsDir?:string;surface?:'cli'|'gui'};
   modelObservation?:{sessionId:string;model:string|null;observedAt?:number};
   codexPermissionObservation?:FieldObservation<CodexPermissionEvidence>;
   peerId: string;

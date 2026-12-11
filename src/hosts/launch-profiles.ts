@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {atomicJson,readJson,sameDirectory} from '../shared/files.js';
-import { processAncestors, processIdentity, codexIsManagedDaemon } from '../process/process.js';
+import { classifyAgyProcess, codexIsManagedDaemon, isCodexProcess, processAncestors, processIdentity } from '../process/process.js';
 import { cleanInstanceEnvironment, neutralEnvironment, configHomeFor } from '../process/environment.js';
 import {BridgeError} from '../shared/errors.js';
 import {type Host,type Peer,type Endpoint} from '../types.js';
@@ -121,7 +121,7 @@ export async function captureUserLaunch(home:string,capture:LaunchCapture,peer:P
                                       
   if(previous&&!capture.force&&(!expectedPid||expectedPid===capture.nativePid)&&!!previous.owned===owned)return{configHome:previous.configHome,owned,cached:true,profile:owned?undefined:initial.profiles.find(value=>value.sourceSession===capture.sessionId&&value.sourcePid===capture.nativePid&&value.sourceGeneration===capture.nativeGeneration)};
   const chain=await(dependencies.ancestors??processAncestors)(capture.sourcePid,16),nativeIndex=chain.findIndex(value=>value.pid===capture.nativePid&&value.startedAt===capture.nativeGeneration),source=chain[0],native=chain[nativeIndex];
-  if(!source||source.startedAt!==capture.sourceGeneration||!native||!new RegExp('^'+capture.host+'(?:\\.exe)?$','i').test(native.name)||expectedPid&&expectedPid!==native.pid||chain.slice(0,nativeIndex).some(value=>/^(?:cmd|powershell|pwsh|bash|zsh|sh)(?:\.exe)?$/i.test(value.name)))throw new BridgeError('launch_capture_unverified','无法确认这份启动环境来自该窗口自身，未记录。');
+  if(!source||source.startedAt!==capture.sourceGeneration||!native||!(capture.host==='codex'?isCodexProcess(native):classifyAgyProcess(native)==='cli')||expectedPid&&expectedPid!==native.pid||chain.slice(0,nativeIndex).some(value=>/^(?:cmd|powershell|pwsh|bash|zsh|sh)(?:\.exe)?$/i.test(value.name)))throw new BridgeError('launch_capture_unverified','无法确认这份启动环境来自该窗口自身，未记录。');
   const scopedHome=capture.env[capture.host==='codex'?'CODEX_HOME':'AGY_HOME'];
   const configHome=scopedHome?path.resolve(peer.cwd,scopedHome):configHomeFor(capture.host,capture.env);
   const exe=native.launchImage??native.image;

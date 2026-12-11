@@ -1,6 +1,6 @@
 # agybridge 使用说明
 
-`agybridge` 让同一台电脑上的 **Antigravity CLI (`agy`)** 和 **Codex CLI (`codex`)** 互相发消息，像两个平等的同事一样异步协作。两边仍然是各自的官方 CLI，保留各自独立的登录、模型服务、上下文与权限边界。
+`agybridge` 让同一台电脑上的 **Antigravity (`agy` CLI / 2.0 桌面端 / IDE)** 和 **Codex (CLI / ChatGPT 桌面端 / VS Code 扩展)** 互相发消息，像两个平等的同事一样异步协作。两边仍然是各自的官方客户端，保留各自独立的登录、模型服务、上下文与权限边界；同时支持桌面端与 IDE 的多对话/多线程共享进程隔离，确保 MCP 与 hooks 正常调用（`agybridge open` 前台接管仍通过终端 CLI 会话打开）。
 
 `agybridge` 只在本机传递消息与核验运行状态，不调用第三方模型，不会替你批准宿主敏感操作，也不会把一方降级为另一方的子代理。
 
@@ -14,7 +14,7 @@
 
 | 组成部分 | 作用 |
 |---|---|
-| AGY 插件 (`plugins/agy`) | 通过 `agy plugin install` 安装到 `~/.gemini/config/plugins/agybridge/`，提供 `codex` MCP 服务（含 `wait_partner` 后台常驻唤醒）、生命周期 hooks（`SessionStart`、`PreInvocation` 快捷指令拦截、`PreToolUse` 自动放行 `mcp_agybridge_codex_*` 与 `invoke_subagent` `nxref:` 展开、`PostToolUse`、`Stop` 兜底唤醒）、`rules/AGENTS.md` 与 `partner` 技能 |
+| AGY 插件 (`plugins/agy`) | 通过 `agy plugin install` 安装到 `~/.gemini/config/plugins/agybridge/`，跨 Antigravity CLI、Antigravity 2.0 桌面端与 Antigravity IDE 共享生效，提供 `codex` MCP 服务（含 `wait_partner` 后台常驻唤醒）、生命周期 hooks（`SessionStart`、`PreInvocation` 快捷指令拦截、`PreToolUse` 自动放行 `call_mcp_tool` / `mcp_agybridge_codex_*` 与 `invoke_subagent` `nxref:` 展开、`PostToolUse`、`Stop` 兜底唤醒）、`rules/AGENTS.md` 与 `partner` 技能 |
 | Codex 插件 (`plugins/codex`) | 通过 `agybridge-local` 本地市场安装到 Codex，提供 `agy.*` MCP 工具、兼容 hooks 与 `partner` 技能 |
 | 本机协调器 | 独立私有目录 `~/.agybridge`（可用 `AGYBRIDGE_HOME` 指定）与 SQLite 持久账本 `agybridge.db`，负责可靠投递、自动唤醒、断线恢复与运行健康监测 |
 | `agybridge` 命令 | 安装更新、配对管理、前台接管、搭档模型配置、消息观察与诊断 |

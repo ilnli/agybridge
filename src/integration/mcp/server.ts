@@ -89,12 +89,12 @@ function agyTools(){
   });
 }
 
-export function codexIdentity(meta:Record<string,unknown>,cwd=process.cwd(),runtime:{pid:number;procStart:string;appServer?:boolean;managedDaemon?:boolean}={pid:process.ppid,procStart:''}):{actor:Actor;registration:RegisterInput}{
+export function codexIdentity(meta:Record<string,unknown>,cwd=process.cwd(),runtime:{pid:number;procStart:string;appServer?:boolean;managedDaemon?:boolean;stdioAppServer?:boolean}={pid:process.ppid,procStart:''}):{actor:Actor;registration:RegisterInput}{
   if(typeof meta.threadId!=='string'||!meta.threadId)throw new BridgeError('unverified_identity','宿主未提供有效的 Codex threadId。');
   const threadId=meta.threadId,sessionId=typeof meta.sessionId==='string'&&meta.sessionId?meta.sessionId:undefined;
   const details=(meta['x-codex-turn-metadata']??{}) as Record<string,unknown>;
   const evidence=codexMetadataEvidence(details),permission=classifyCodexPermission(evidence);
-  return{actor:{host:'codex',sessionId:threadId,callId:typeof meta.callId==='string'?meta.callId:randomUUID(),...(sessionId&&threadId!==sessionId?{via:threadId}:{}),...(typeof meta.turnId==='string'?{turnId:meta.turnId}:{})},registration:{host:'codex',sessionId:threadId,cwd,name:'Codex',kind:threadId===sessionId?'root':'unknown',permission,replyContract:1,endpoint:{mode:'embedded',address:'',epoch:`embedded:${runtime.pid}:${runtime.procStart}:${threadId}`,pid:runtime.pid,procStart:runtime.procStart,configHome:codexHome(),processKind:runtime.appServer?'app-server':'foreground',codexPermission:evidence,...(runtime.managedDaemon?{daemon:{address:'',...evidence}}:{})}}};
+  return{actor:{host:'codex',sessionId:threadId,callId:typeof meta.callId==='string'?meta.callId:randomUUID(),...(sessionId&&threadId!==sessionId?{via:threadId}:{}),...(typeof meta.turnId==='string'?{turnId:meta.turnId}:{})},registration:{host:'codex',sessionId:threadId,cwd,name:'Codex',kind:threadId===sessionId?'root':'unknown',permission,replyContract:1,endpoint:{mode:'embedded',address:'',epoch:`embedded:${runtime.pid}:${runtime.procStart}:${threadId}`,pid:runtime.pid,procStart:runtime.procStart,configHome:codexHome(),processKind:runtime.appServer?'app-server':'foreground',codexPermission:evidence,...(runtime.stdioAppServer?{nativeSession:{interactive:true,surface:'gui'}}:{}),...(runtime.managedDaemon?{daemon:{address:'',...evidence}}:{})}}};
 }
 
 export function registerMcpIdentity<T=any>(connection:Pick<BrokerSession,'request'>,method:'register'|'mcp.register',input:unknown):Promise<T>{return connection.request<T>(method,input,{timeout:45000});}
@@ -114,27 +114,40 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
   const brokerCall=<T=any>(method:string,params:unknown={},callOptions:{timeout?:number;mutation?:boolean;signal?:AbortSignal}={})=>connection.request<T>(method,params,callOptions);
   let codexRuntime=options.codexRuntime;
   let agyRuntime=options.agyRuntime;
-  let agyWorkspaceCwd:string|undefined;
-  let agyRootsQuery:Promise<string|undefined>|undefined;
-  if(host==='agy'){
-    server.setNotificationHandler(RootsListChangedNotificationSchema,async()=>{agyWorkspaceCwd=undefined;});
-  }
-  const resolveAgyCwd=async(runtime:{cwd?:string}):Promise<{cwd:string;cwdFallback?:true}>=>{
-    if(runtime.cwd&&path.isAbsolute(runtime.cwd))return{cwd:runtime.cwd};
-    if(agyWorkspaceCwd)return{cwd:agyWorkspaceCwd};
-    if(server.getClientCapabilities()?.roots){
-      agyRootsQuery??=server.listRoots(undefined,{timeout:1500}).then(result=>{
-        const roots=(result?.roots??[]).filter(r=>typeof r?.uri==='string'&&r.uri.startsWith('file://'));
-        const uri=roots.at(-1)?.uri;
-        if(!uri)return undefined;
-        try{agyWorkspaceCwd=fileURLToPath(uri);return agyWorkspaceCwd;}catch{return undefined;}
-      },()=>undefined).finally(()=>{agyRootsQuery=undefined;});
-      const resolved=await agyRootsQuery;
-      if(resolved)return{cwd:resolved};
+  let mcpWorkspaceCwd:string|undefined;
+  let mcpRootsQuery:Promise<string|undefined>|undefined;
+  server.setNotificationHandler(RootsListChangedNotificationSchema,async()=>{mcpWorkspaceCwd=undefined;});
+  const queryMcpRoot=async():Promise<string|undefined>=>{
+    if(mcpWorkspaceCwd)return mcpWorkspaceCwd;
+    if(!server.getClientCapabilities()?.roots)return undefined;
+    mcpRootsQuery??=server.listRoots(undefined,{timeout:1500}).then(result=>{
+      const roots=(result?.roots??[]).filter(r=>typeof r?.uri==='string'&&r.uri.startsWith('file://'));
+      const uri=roots.at(-1)?.uri;
+      if(!uri)return undefined;
+      try{mcpWorkspaceCwd=fileURLToPath(uri);return mcpWorkspaceCwd;}catch{return undefined;}
+    },()=>undefined).finally(()=>{mcpRootsQuery=undefined;});
+    return await mcpRootsQuery;
+  };
+  const resolveAgyCwd=async(runtime:{cwd?:string;gui?:boolean}):Promise<{cwd:string;cwdFallback?:true}>=>{
+    if(runtime.gui){
+      const rooted=await queryMcpRoot();
+      if(rooted)return{cwd:rooted};
+      return{cwd:process.cwd(),cwdFallback:true};
     }
+    if(runtime.cwd&&path.isAbsolute(runtime.cwd))return{cwd:runtime.cwd};
+    const rooted=await queryMcpRoot();
+    if(rooted)return{cwd:rooted};
     const current=process.cwd(),pluginRoot=process.env.PLUGIN_ROOT;
     const isPluginDir=!!pluginRoot&&sameDirectory(current,pluginRoot);
     return{cwd:current,...(isPluginDir?{cwdFallback:true as const}:{})};
+  };
+  const resolveCodexCwd=async(runtime:{stdioAppServer?:boolean}):Promise<{cwd:string;cwdFallback?:true}>=>{
+    if(runtime.stdioAppServer&&!process.env.AGYBRIDGE_OWNED_LAUNCH){
+      const rooted=await queryMcpRoot();
+      if(rooted)return{cwd:rooted};
+      return{cwd:process.cwd(),cwdFallback:true};
+    }
+    return{cwd:process.cwd()};
   };
   let bridgeRuntime:Promise<{pid:number;procStart:string}>|undefined;
   const bridgeIdentity=()=>bridgeRuntime??=processIdentity(process.pid).then(native=>({pid:native.pid,procStart:native.startedAt}));
@@ -178,9 +191,12 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
       if(request.params.name==='set_enabled'&&(request.params.arguments as {enabled?:boolean}|undefined)?.enabled===true)throw new BridgeError('member_enable_human_required','开启必须由用户亲自输入 agybridge on，或在独立终端运行 agybridge on <宿主> --member <成员 ID>。');
       let actor:Actor;
       if(host==='codex'){
-        const boundaryStartedAt=Date.now(),identity=codexIdentity((request.params._meta??{}) as Record<string,unknown>,process.cwd(),await(codexRuntime??=codexProcessIdentity()));
-        const disabled=disabledMember(bridgeHome(),{host,sessionId:identity.actor.sessionId,...await codexRuntime!,configHome:codexHome()});
-        localContext={host,sessionId:identity.actor.sessionId,...await codexRuntime!,configHome:codexHome()};
+        const nativeRuntime=await(codexRuntime??=codexProcessIdentity());
+        const {cwd,cwdFallback}=await resolveCodexCwd(nativeRuntime);
+        const boundaryStartedAt=Date.now(),identity=codexIdentity((request.params._meta??{}) as Record<string,unknown>,cwd,nativeRuntime);
+        if(cwdFallback)identity.registration.cwdFallback=true;
+        const disabled=disabledMember(bridgeHome(),{host,sessionId:identity.actor.sessionId,...nativeRuntime,configHome:codexHome()});
+        localContext={host,sessionId:identity.actor.sessionId,...nativeRuntime,configHome:codexHome()};
         if(disabled){
           codexPartnerActor(identity.actor,{id:disabled.peerId,kind:identity.registration.kind});
           locallyDisabled=true;if(request.params.name!=='status')return off({host,id:disabled.peerId});
@@ -192,7 +208,7 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
           const registered=await registerMcpIdentity<{id:string;enabled?:boolean;kind?:Peer['kind'];binding?:Actor['binding']}>(connection,'mcp.register',identity.registration);
           actor=codexPartnerActor(identity.actor,registered);
           if(registered.enabled===false)return off({host,id:registered.id});
-          await capture(actor.sessionId,await codexRuntime!);
+          await capture(actor.sessionId,nativeRuntime);
         }
       }else{
         const runtime=await(agyRuntime??=agyProcessIdentity());
@@ -211,7 +227,7 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
           const agyLs=extractAgyLsConnection(process.env);
           const registered=await registerMcpIdentity<{id:string;enabled?:boolean;binding?:Actor['binding']}>(connection,'mcp.register',{...identity.registration,...(agyLs?{agyLs}:{})});
           if(registered.enabled===false)return off({host:'agy',id:registered.id});
-          await capture(identity.actor.sessionId,{pid:runtime.pid,procStart:runtime.procStart});
+          if(!runtime.gui)await capture(identity.actor.sessionId,{pid:runtime.pid,procStart:runtime.procStart});
           actor={...identity.actor,memberId:registered.id,...(registered.binding?{binding:registered.binding}:{})};
         }
       }

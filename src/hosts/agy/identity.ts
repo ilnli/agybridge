@@ -2,6 +2,7 @@ import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
+import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { BridgeError } from '../../shared/errors.js';
 import { agyAppDataDirs, agyHome, findAgySessionAppDataDirs, resolveAgyAppDataDir } from '../../shared/local-paths.js';
@@ -15,6 +16,12 @@ export interface AgyCandidateParent {
 export interface AgySubagentLineage {
   isSubagent:boolean;
   parentId?:string;
+}
+
+export function expandHomePath(value:string):string{
+  if(value==='~')return homedir();
+  if(value.startsWith('~/')||value.startsWith('~\\'))return path.join(homedir(),value.slice(2));
+  return value;
 }
 
 export function agyArtifactsDir(configHome:string,conversationId:string):string{
@@ -157,7 +164,7 @@ export function detectAgySubagentLineage(options:{
 export function agyMcpIdentity(
   meta:Record<string,unknown>,
   cwd=process.cwd(),
-  runtime:{pid:number;procStart:string;acp?:boolean}={pid:process.ppid,procStart:''},
+  runtime:{pid:number;procStart:string;acp?:boolean;gui?:boolean}={pid:process.ppid,procStart:''},
   configHome=agyHome(),
 ):{actor:Actor;registration:RegisterInput}{
   const conversationId=typeof meta['antigravity.google/conversation_id']==='string'&&meta['antigravity.google/conversation_id']
@@ -169,8 +176,9 @@ export function agyMcpIdentity(
         :undefined;
   if(!conversationId)throw new BridgeError('unverified_identity','宿主未提供有效的 AGY conversation_id。');
   const rootId=nonEmptyString(meta['antigravity.google/root_conversation_id']);
-  const reportedDir=meta['antigravity.google/artifacts_dir'];
-  const artifactsDirFallback=typeof reportedDir!=='string'||!reportedDir;
+  const reportedDir=typeof meta['antigravity.google/artifacts_dir']==='string'&&meta['antigravity.google/artifacts_dir']
+    ?expandHomePath(meta['antigravity.google/artifacts_dir']):undefined;
+  const artifactsDirFallback=!reportedDir;
   const artifactsDir=artifactsDirFallback?agyArtifactsDir(configHome,conversationId):reportedDir;
   const isSubagent=rootId!==undefined&&rootId!==conversationId;
   const mode=runtime.acp?'agy-acp':'agy-tui';
@@ -202,7 +210,7 @@ export function agyMcpIdentity(
         configHome,
         questionSupport:true,
         processKind:runtime.acp?'app-server':'foreground',
-        nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp},
+        nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp,...(runtime.gui?{surface:'gui' as const}:{})},
       },
     },
   };
@@ -210,7 +218,7 @@ export function agyMcpIdentity(
 
 export function agyHookRegistration(
   input:Record<string,unknown>,
-  runtime:{pid:number;procStart:string;acp?:boolean;cwd?:string},
+  runtime:{pid:number;procStart:string;acp?:boolean;gui?:boolean;cwd?:string},
   configHome=agyHome(),
 ):RegisterInput{
   const conversationId=typeof input.conversationId==='string'&&input.conversationId
@@ -220,13 +228,23 @@ export function agyHookRegistration(
       :undefined;
   if(!conversationId)throw new BridgeError('unverified_identity','AGY hook 缺少 conversationId。');
   const workspaces=Array.isArray(input.workspacePaths)?input.workspacePaths.filter((item):item is string=>typeof item==='string'&&item.length>0):[];
-  const cwd=(runtime.cwd&&path.isAbsolute(runtime.cwd)?runtime.cwd:undefined)
-    ??(typeof input.cwd==='string'&&input.cwd&&workspaces.length===0?input.cwd:workspaces[0]??(typeof input.cwd==='string'&&input.cwd?input.cwd:process.cwd()));
-  const reportedDir=input.artifactDirectoryPath;
-  const artifactsDirFallback=typeof reportedDir!=='string'||!reportedDir;
+  const inputCwd=typeof input.cwd==='string'&&input.cwd?input.cwd:undefined;
+  let cwd:string,cwdFallback=false;
+  if(runtime.gui){
+    const resolved=workspaces[0]??inputCwd;
+    if(resolved)cwd=resolved;
+    else{cwd=process.cwd();cwdFallback=true;}
+  }else{
+    cwd=(runtime.cwd&&path.isAbsolute(runtime.cwd)?runtime.cwd:undefined)
+      ??(inputCwd&&workspaces.length===0?inputCwd:workspaces[0]??inputCwd??process.cwd());
+  }
+  const reportedDir=typeof input.artifactDirectoryPath==='string'&&input.artifactDirectoryPath
+    ?expandHomePath(input.artifactDirectoryPath):undefined;
+  const artifactsDirFallback=!reportedDir;
   const artifactsDir=artifactsDirFallback?agyArtifactsDir(configHome,conversationId):reportedDir;
-  const reportedTranscript=input.transcriptPath;
-  const transcriptPathFallback=typeof reportedTranscript!=='string'||!reportedTranscript;
+  const reportedTranscript=typeof input.transcriptPath==='string'&&input.transcriptPath
+    ?expandHomePath(input.transcriptPath):undefined;
+  const transcriptPathFallback=!reportedTranscript;
   const transcriptPath=transcriptPathFallback?transcriptIn(artifactsDir):reportedTranscript;
   const model=typeof input.modelName==='string'&&input.modelName?input.modelName:undefined;
   const subagent=agyInputSubagentLineage(input,conversationId);
@@ -242,6 +260,7 @@ export function agyHookRegistration(
     permission:'unknown',
     ...(model?{model}:{}),
     replyContract:1,
+    ...(cwdFallback?{cwdFallback:true}:{}),
     artifactsDirFallback,transcriptPathFallback,
     endpoint:{
       mode,
@@ -252,7 +271,7 @@ export function agyHookRegistration(
       configHome,
       questionSupport:true,
       processKind:runtime.acp?'app-server':'foreground',
-      nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp},
+      nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp,...(runtime.gui?{surface:'gui' as const}:{})},
     },
   };
 }

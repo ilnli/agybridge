@@ -101,7 +101,11 @@ export function selectHostLaunch(host:Host,config:BridgeConfig,options:HostLaunc
     ...(environmentProfile!==profile?{environmentProfile}:{}),...(updatedFrom?{updatedFrom}:{})};
 }
 
-export function launchSource(executable:string,kind?:LaunchProfile['kind']):string{return /[\\/]ChatGPT\.app[\\/]/i.test(executable)?'ChatGPT 应用自带':/[\\/](?:Cellar|Caskroom|opt)[\\/]/.test(executable)?'Homebrew':kind==='daemon'||/[\\/]app-server-daemon[\\/]/.test(executable)?'daemon':kind==='managed'?'已核验托管入口':executable;}
+export function launchSource(executable:string,kind?:LaunchProfile['kind']):string{
+  if(/[\\/]extensions[\\/]openai\.chatgpt-[^\\/]+/i.test(executable))return'VS Code 扩展自带';
+  if(/[\\/](?:ChatGPT|Codex)\.app[\\/]/i.test(executable)||/[\\/]OpenAI\.(?:ChatGPT|Codex)(?:$|[_\\/])/i.test(executable))return'ChatGPT / Codex 桌面应用自带';
+  return /[\\/](?:Cellar|Caskroom|opt)[\\/]/.test(executable)?'Homebrew':kind==='daemon'||/[\\/]app-server-daemon[\\/]/.test(executable)?'daemon':kind==='managed'?'已核验托管入口':executable;
+}
 export function launchDiagnostics(launch:HostLaunch){
   return commandDiagnostics([launch.executable.command,...launch.executable.prefix],{...launch.profile?.env,...launch.env});
 }
