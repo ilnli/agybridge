@@ -353,7 +353,7 @@ for(const existing of [true,false])test(existing?'Windows 更新预检拒绝时�
   assert.equal(result.installed,true);assert.equal(result.brokerRestarted,false);
   assert.equal(result.brokerUpdateFailure.phase,'preflight');
   assert.equal(result.brokerUpdateFailure.code,'bootstrap_context_unavailable');
-  assert.match(result.brokerUpdateFailure.message,/普通 PowerShell.*agybridge update/);
+  assert.match(result.next.join('\n'),/普通 PowerShell.*agybridge update/);
   assert.doesNotMatch(result.brokerUpdateFailure.message,/交接。$/);
   assert.deepEqual(steps,existing?['probe','ping']:['probe','ping','status']);
   assert.equal(await startupHeldElsewhere(f.home),false);
@@ -361,9 +361,9 @@ for(const existing of [true,false])test(existing?'Windows 更新预检拒绝时�
   if(existing){
     assert.equal(pending?.buildId,activeRuntime(f.home)?.buildId);
     assert.doesNotMatch(result.notes.join('\n'),/agybridge bootstrap/);
-    assert.match(result.notes.join('\n'),/普通 PowerShell.*agybridge update/);
+    assert.match(result.next.join('\n'),/普通 PowerShell.*agybridge update/);
   }else assert.equal(pending,undefined);
-  assert.ok(result.notes.some((note:string)=>note.includes('普通 PowerShell')));
+  assert.ok(result.next.some((note:string)=>note.includes('普通 PowerShell')));
   if(!existing){
     steps.length=0;
     const retry=await setup({home:f.home,repairLegacy:true},f.services) as {brokerRestarted:boolean};
