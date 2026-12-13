@@ -1,6 +1,6 @@
 {
   "name": "agybridge",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Antigravity (AGY CLI / App / IDE) <-> Codex (CLI / Desktop) equal peer partner bridge",
   "logo": "assets/logo.svg"
 }
