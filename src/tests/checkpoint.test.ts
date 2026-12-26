@@ -125,3 +125,106 @@ test('压缩恢复事实：摘要已带完整正文的搭档消息不再要求�
   const plain=f.broker.recovery.facts(actor)!.text;
   assert.ok(plain.includes(`newest first): "${second.id}", "${first.id}"; re-read these msg ids`),'没有摘要时照旧');
 });
+
+test('AGY Orchestrator dual 模式仅配对 plan 槽位时支持 SessionStart、压缩恢复与 checkpoint，并在 execute 配对后保留',async t=>{
+  const f=fixture(t);
+  const rootInput=registration('agy','conv-plan-only');
+  rootInput.endpoint.configHome=f.broker.home;
+  rootInput.endpoint.mode='agy-tui';
+  const root=f.store.register(rootInput);
+  f.store.saveEndpoint({...f.store.endpoint(root.id)!,mode:'agy-tui'});
+  const binding=f.store.bindings.current(root.id)!;
+  const actor={host:'agy' as const,sessionId:'conv-plan-only',callId:'call-plan',binding:{key:binding.key,epoch:binding.epoch}};
+  const planSlot=f.store.ensureAgySlot(root,actor,'plan');
+  const planCodex=f.store.register(registration('codex','codex-plan-only',{name:'Astra Plan'}));
+  const planPair=f.store.pair(planSlot.peer.id,planCodex.id,false,'plan');
+  const planMsg=f.store.accept(planPair,planCodex,'审查意见：注意并发竞态','plan-msg-1');
+  f.store.transition(planMsg.id,'contextObserved');
+
+  const hook=(event:string,fields:Record<string,unknown>={})=>f.broker.dispatch('hook',{
+    host:'agy',conversationId:'conv-plan-only',hookEventName:event,context_key:`${binding.pid}:${binding.procStart}:plan`,actor,...fields,
+  }) as Promise<{injectSteps?:{systemMessage:{systemMessage:string}}[]}>;
+
+  const start=await hook('SessionStart');
+  const startText=start.injectSteps?.map(s=>s.systemMessage.systemMessage).join('\n')??'';
+  assert.match(startText,new RegExp(`pair "${planPair.id}" \\(plan\\), partner "Astra Plan"`));
+  assert.match(startText,new RegExp(`"${planMsg.id}"`));
+
+  const file=path.join(tmpdir(),'dual-plan-checkpoint.md');
+  const saved=f.broker.recovery.checkpoint(actor,{action:'set',path:file});
+  assert.equal(saved.path,file);
+  assert.equal(f.broker.recovery.checkpoint(actor,{action:'get'}).path,file);
+
+  const compacted=await hook('PreInvocation',{
+    prompt:'after compact in plan mode',
+    agy_transcript:{compaction:{id:'cmp-plan-1',at:Date.now(),compactedMessageIds:[planMsg.id]}},
+  });
+  const compactText=compacted.injectSteps?.map(s=>s.systemMessage.systemMessage).join('\n')??'';
+  assert.match(compactText,/审查意见：注意并发竞态/);
+  assert.match(compactText,/\[agybridge task_routing_profile /);
+
+  const execCodex=f.store.register(registration('codex','codex-exec-later',{name:'Sol Exec'}));
+  f.store.pair(root.id,execCodex.id,false,'execute');
+  assert.equal(f.broker.recovery.checkpoint(actor,{action:'get'}).path,file);
+  assert.equal(f.broker.recovery.checkpoint(actor,{action:'clear'}).path,undefined);
+});
+
+test('AGY Orchestrator dual 模式双槽位均已配对时汇总 extra slot pairs、问题计数、摘要与未读消息',async t=>{
+  const f=fixture(t);
+  const rootInput=registration('agy','conv-dual-both');
+  rootInput.endpoint.configHome=f.broker.home;
+  rootInput.endpoint.mode='agy-tui';
+  const root=f.store.register(rootInput);
+  f.store.saveEndpoint({...f.store.endpoint(root.id)!,mode:'agy-tui'});
+  const binding=f.store.bindings.current(root.id)!;
+  const actor={host:'agy' as const,sessionId:'conv-dual-both',callId:'call-both',binding:{key:binding.key,epoch:binding.epoch}};
+
+  const execCodex=f.store.register(registration('codex','codex-exec-both',{name:'Sol Exec'}));
+  const execPair=f.store.pair(root.id,execCodex.id,false,'execute');
+  const planSlot=f.store.ensureAgySlot(root,actor,'plan');
+  const planCodex=f.store.register(registration('codex','codex-plan-both',{name:'Astra Plan'}));
+  const planPair=f.store.pair(planSlot.peer.id,planCodex.id,false,'plan');
+
+  const execMsg=f.store.accept(execPair,execCodex,'执行侧已完成迁移','exec-msg-1');
+  f.store.transition(execMsg.id,'contextObserved');
+  const planMsg=f.store.accept(planPair,planCodex,'规划侧补充边界条件','plan-msg-2');
+  f.store.transition(planMsg.id,'contextObserved');
+
+  await f.broker.dispatch('question.create',{actor:{host:'codex',sessionId:'codex-exec-both',callId:'qc-1'},questions:[{id:'q1',header:'E',question:'Exec?',isOther:false,options:[{label:'A',description:'a'},{label:'C',description:'c'}]}]});
+  await f.broker.dispatch('question.create',{actor:{host:'codex',sessionId:'codex-plan-both',callId:'qc-2'},questions:[{id:'q2',header:'P',question:'Plan?',isOther:false,options:[{label:'B',description:'b'},{label:'D',description:'d'}]}]});
+
+  const digestFacts=f.broker.recovery.facts(actor,{includeMessages:true,messageIds:[planMsg.id,execMsg.id]})!;
+  assert.match(digestFacts.text,new RegExp(`pair "${execPair.id}"`));
+  assert.match(digestFacts.text,new RegExp(`extra slot pairs: plan="${planPair.id}" partner "Astra Plan"`));
+  assert.match(digestFacts.text,/pending questions: 2/);
+  assert.match(digestFacts.text,/执行侧已完成迁移/);
+  assert.match(digestFacts.text,/规划侧补充边界条件/);
+  assert.match(digestFacts.text,/"partner_role":"plan"/);
+  assert.match(digestFacts.text,/"partner_role":"execute"/);
+
+  const plainFacts=f.broker.recovery.facts(actor)!;
+  assert.ok(plainFacts.text.includes(`"${planMsg.id}"`)&&plainFacts.text.includes(`"${execMsg.id}"`));
+});
+
+test('AGY Orchestrator dual 模式仅 plan 槽位丢失配对时 SessionStart 正常注入 pairLoss 恢复事实',async t=>{
+  const f=fixture(t);
+  const rootInput=registration('agy','conv-plan-loss');
+  rootInput.endpoint.configHome=f.broker.home;
+  rootInput.endpoint.mode='agy-tui';
+  const root=f.store.register(rootInput);
+  f.store.saveEndpoint({...f.store.endpoint(root.id)!,mode:'agy-tui'});
+  const binding=f.store.bindings.current(root.id)!;
+  const actor={host:'agy' as const,sessionId:'conv-plan-loss',callId:'call-loss',binding:{key:binding.key,epoch:binding.epoch}};
+
+  const planSlot=f.store.ensureAgySlot(root,actor,'plan');
+  const planCodex=f.store.register(registration('codex','codex-plan-loss',{name:'Lost Astra'}));
+  const planPair=f.store.pair(planSlot.peer.id,planCodex.id,false,'plan');
+  f.store.unpair(planPair.id,{reason:'session_deleted'});
+
+  const start=await f.broker.dispatch('hook',{
+    host:'agy',conversationId:'conv-plan-loss',hookEventName:'SessionStart',context_key:`${binding.pid}:${binding.procStart}:loss`,actor,
+  }) as {injectSteps?:{systemMessage:{systemMessage:string}}[]};
+  const startText=start.injectSteps?.map(s=>s.systemMessage.systemMessage).join('\n')??'';
+  assert.match(startText,/agybridge recovery facts rev /);
+  assert.match(startText,new RegExp(planPair.id));
+});

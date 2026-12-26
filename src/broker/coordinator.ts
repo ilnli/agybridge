@@ -4436,7 +4436,8 @@ export class Broker {
       const resumed=event==='PreInvocation'&&!isWaiterWake&&currentEpoch&&
         this.store.setting<string>(epochKey)!==currentEpoch&&this.store.bindings.lineage(rootPeer.id).length>1;
       const hasAnyPair=this.store.agyFamilyPeers(rootPeer.id).some(m=>!!this.store.pairFor(m.id));
-      if((event==='SessionStart'||resumed||unseen)&&(hasAnyPair||pairLoss(this.store,rootPeer))){
+      const hasFamilyLoss=this.store.agyFamilyPeers(rootPeer.id).some(m=>!!pairLoss(this.store,m));
+      if((event==='SessionStart'||resumed||unseen)&&(hasAnyPair||hasFamilyLoss)){
         const recovery=this.recovery.facts(actor,unseen?{includeMessages:true,messageIds:unseen.compactedMessageIds}:{includeMessages:false});
         if(recovery?.text){
           contexts.push(recovery.text);
