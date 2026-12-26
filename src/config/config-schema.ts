@@ -6,6 +6,7 @@ import {type BridgeConfig} from '../types.js';
 export interface ConfigField {key:string;internal:string;schema:z.ZodType;expected:string;safe:boolean;immutable?:boolean}
 const positive=z.number().int().positive().max(Number.MAX_SAFE_INTEGER),duration=positive.max(2147483647),nonempty=z.string().min(1);
 const profileName=z.string().refine(value=>value.trim().length>0);
+const routingProfileName=z.string().trim().toLowerCase().transform(value=>value==='auto'||value==='negotiate'?'autonomous':value).pipe(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/));
 const field=(key:string,internal:string,schema:z.ZodType,expected:string,safe=false):ConfigField=>({key,internal,schema,expected,safe});
 export const CONFIG_FIELDS:ConfigField[]=[
   {...field('schema_version','version',z.literal(1),'1'),immutable:true},
@@ -14,6 +15,7 @@ export const CONFIG_FIELDS:ConfigField[]=[
   field('collaboration.subagent_send','subagentSend',z.enum(['allow-verified','deny']),'allow-verified 或 deny'),
   field('collaboration.orchestrator_mode','orchestratorMode',z.enum(['single','dual']),'single 或 dual',true),
   field('collaboration.codex_subagents','codexSubagents',z.enum(['enabled','host']),'enabled 或 host'),
+  field('collaboration.routing_profile','routingProfile',routingProfileName,'路由配置名（default、autonomous 或自定义名称，仅限小写字母、数字、连字符和下划线）',true),
   field('collaboration.sync_tip_minutes','syncTipMinutes',z.number().int().nonnegative().max(2147483647),'0～2147483647 的整数分钟，0 关闭',true),
   field('collaboration.context_tip_tokens','contextTipTokens',z.array(positive).max(16).refine(values=>values.every((value,index)=>index===0||value>values[index-1]!)),'最多 16 个严格递增的正整数 token 阈值，空数组关闭上下文提醒',true),
   field('collaboration.idle_notice_minutes','idleNoticeMinutes',z.number().int().nonnegative().max(2147483647),'0～2147483647 的整数分钟，0 关闭',true),

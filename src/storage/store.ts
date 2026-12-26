@@ -17,7 +17,7 @@ import { mergeAgyNativeSession } from '../hosts/agy/identity.js';
 import type { PartnerQuestion } from '../integration/mcp/questions.js';
 import { runtimeProfile } from '../broker/profiles/runtime-profile.js';
 import {emptyDeliveryCounts,type DeliveryCounts} from '../broker/health/contracts.js';
-import { initializeSchema, RECONCILABLE_MESSAGE_STATES } from './schema.js';
+import { ENDPOINT_MAY_BE_ACTIVE, initializeSchema, RECONCILABLE_MESSAGE_STATES } from './schema.js';
 import { hookContextMatches, registrationWindow, SessionBindings, windowKey } from '../integration/hooks/session-bindings.js';
 import { PairSelections } from '../broker/pairing/pair-selection.js';
 import { memberEnabled } from '../broker/member-control.js';
@@ -41,7 +41,9 @@ const messageFrom = (r: Row): Message => ({ id:r.id as string,pairId:r.pair_id a
 
 function openDatabase(filename:string):DatabaseSync{
   const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
-  return new DatabaseSync(filename,{timeout:0,enableForeignKeyConstraints:true});
+  const db=new DatabaseSync(filename,{timeout:0,enableForeignKeyConstraints:true});
+  db.exec('PRAGMA cache_size=-8192');
+  return db;
 }
 
 export class Store {
@@ -135,6 +137,7 @@ export class Store {
     });
   }
   setting<T>(key: string): T | undefined { const value=this.rawSetting(key);if(value===undefined)return;try{return JSON.parse(value) as T;}catch{throw new BridgeError('record_invalid','状态记录无法解析：'+key);} }
+  settingKeys(family:string):string[]{return statement(this.db,'SELECT key FROM settings WHERE key>=? AND key<? ORDER BY key').all(...familyRange(family)).map(row=>String(row.key));}
   setSetting(key: string, value: unknown): void { writeSetting(this.db,key,value); }
   deleteSetting(key: string): void { deleteSetting(this.db,key); }
   ongoingCodexRecycles():string[]{
@@ -349,8 +352,17 @@ export class Store {
     return true;
   }
   endpoints(peerId?: string): Endpoint[] { return (peerId?statement(this.db,'SELECT * FROM endpoints WHERE peer_id=?').all(peerId):statement(this.db,'SELECT * FROM endpoints').all()).flatMap(row=>{const endpoint=this.decode<Endpoint>('endpoint',row.peer_id+':'+row.epoch,String(row.data));return endpoint?[endpoint]:[];}); }
+  activeEndpoints(peerId?: string): Endpoint[] {
+    const sql=peerId
+      ?`SELECT * FROM endpoints WHERE peer_id=? AND ${ENDPOINT_MAY_BE_ACTIVE}`
+      :`SELECT * FROM endpoints WHERE ${ENDPOINT_MAY_BE_ACTIVE}`;
+    return (peerId?statement(this.db,sql).all(peerId):statement(this.db,sql).all()).flatMap(row=>{
+      const endpoint=this.decode<Endpoint>('endpoint',row.peer_id+':'+row.epoch,String(row.data));
+      return endpoint?.active?[endpoint]:[];
+    });
+  }
   endpoint(peerId: string): Endpoint | undefined {
-    const active=this.endpoints(peerId).filter(e=>e.active);
+    const active=this.activeEndpoints(peerId);
     if(this.bindings.current(peerId)&&this.peer(peerId).owner==='user'){
       const foreground=active.filter(e=>e.mode!=='app-server'&&e.mode!=='agy-acp');
       if(foreground.length>1)throw new BridgeError('ambiguous_endpoint','同一窗口有多个存活端点，请重新加载插件。');
@@ -362,7 +374,7 @@ export class Store {
     if(candidates.length>1)throw new BridgeError('ambiguous_endpoint','同一会话有多个存活端点，请先明确选择。');
     return candidates[0];
   }
-  deactivate(peerId: string, epoch?: string): void { for(const ep of this.endpoints(peerId))if(!epoch||ep.epoch===epoch)this.saveEndpoint({...ep,active:false}); }
+  deactivate(peerId: string, epoch?: string): void { for(const ep of this.activeEndpoints(peerId))if(!epoch||ep.epoch===epoch)this.saveEndpoint({...ep,active:false}); }
   placeholder(host: Host, cwd: string, role?: PartnerRole): Peer { return this.savePeer({id:randomUUID(),host,sessionId:null,cwd,name:role?`agybridge · ${host} (${role}) 搭档`:`agybridge · ${host} 搭档`,kind:'root',parentId:null,owner:'nxbridge',state:'starting',permission:'unknown',...(role?{orchestratorRole:role}:{}),updatedAt:Date.now()}); }
   agyRootId(peerId:string):string{const peer=this.getPeer(peerId);return peer?.slotOf??peerId;}
   slotPeers(rootPeerId:string):Peer[]{return this.peers().filter(p=>p.host==='agy'&&p.slotOf===rootPeerId);}
@@ -695,4 +707,19 @@ export class Store {
     return{pairs,sending};
   }
   recover(): void {for(const row of statement(this.db,"SELECT id,sender,recipient FROM messages WHERE state='sending'").all())this.faults.sync('message_recover:'+row.id,()=>this.transaction(()=>{if(memberEnabled(this,this.peer(row.sender as string))&&memberEnabled(this,this.peer(row.recipient as string)))this.transition(row.id as string,'unknown',undefined,'协调器在提交确认完成前退出，需要核对目标历史');}));}
+  settleStaleSending(maxAgeMs=30000,now=Date.now(),inFlight?:ReadonlySet<string>):string[]{
+    const cutoff=now-maxAgeMs,settled:string[]=[];
+    for(const row of statement(this.db,"SELECT id,sender,recipient FROM messages WHERE state='sending' AND updated_at<=?").all(cutoff)){
+      const id=row.id as string;
+      if(inFlight?.has(id))continue;
+      this.faults.sync('message_stale_sending:'+id,()=>this.transaction(()=>{
+        const current=this.message(id);
+        if(current.state!=='sending'||current.updatedAt>cutoff)return;
+        if(!memberEnabled(this,this.peer(row.sender as string))||!memberEnabled(this,this.peer(row.recipient as string)))return;
+        this.transition(id,'unknown',undefined,'投递中断超过 30 秒未确认，已记为结果不明且不自动重发');
+        settled.push(id);
+      }));
+    }
+    return settled;
+  }
 }

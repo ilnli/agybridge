@@ -43,18 +43,42 @@ export function modelRequestLog(row:LogRow,turnId:string,pid:number):ModelReques
                                            
 export class CodexModelRequests {
   private cache=new Map<string,{at:number;value?:ModelRequestStatus}>();
-  read(home:string,sessionId:string,turnId:string,pid:number):ModelRequestStatus|undefined{
+  private connections?:Map<string,DatabaseSync|null>;
+  private batchDepth=0;
+  batch<T>(work:()=>T):T{
+    if(this.batchDepth++===0)this.connections=new Map();
+    try{return work();}
+    finally{
+      if(--this.batchDepth===0){
+        const open=this.connections;this.connections=undefined;
+        if(open)for(const db of open.values())try{db?.close();}catch{}
+      }
+    }
+  }
+  read(home:string,sessionId:string,turnId:string,pid:number,completedAt?:number):ModelRequestStatus|undefined{
     const key=JSON.stringify([home,sessionId,turnId,pid]),cached=this.cache.get(key),now=Date.now();
-    if(cached&&now-cached.at<5000)return cached.value;
-    let db:DatabaseSync|undefined,value:ModelRequestStatus|undefined;
+    if(cached&&(now-cached.at<5000||completedAt!==undefined&&cached.at-completedAt>=5000))return cached.value;
+    let db:DatabaseSync|undefined,value:ModelRequestStatus|undefined,ownsDb=false;
     try{
-      const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
-      db=new DatabaseSync(path.join(home,'logs_2.sqlite'),{readOnly:true,timeout:50});
-      {
+      if(this.connections){
+        if(this.connections.has(home))db=this.connections.get(home)??undefined;
+        else{
+          try{
+            const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+            db=new DatabaseSync(path.join(home,'logs_2.sqlite'),{readOnly:true,timeout:50});
+            this.connections.set(home,db);
+          }catch{this.connections.set(home,null);}
+        }
+      }else{
+        const {DatabaseSync}=createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+        db=new DatabaseSync(path.join(home,'logs_2.sqlite'),{readOnly:true,timeout:50});
+        ownsDb=true;
+      }
+      if(db){
         const rows=db.prepare("SELECT ts,ts_nanos,target,process_uuid,feedback_log_body FROM logs WHERE thread_id=? ORDER BY ts DESC,ts_nanos DESC,id DESC LIMIT 256").all(sessionId) as unknown as LogRow[];
         for(const row of rows){value=modelRequestLog(row,turnId,pid);if(value)break;}
       }
-    }catch{}finally{db?.close();}
+    }catch{}finally{if(ownsDb)db?.close();}
     this.cache.delete(key);this.cache.set(key,{at:now,value});while(this.cache.size>64)this.cache.delete(this.cache.keys().next().value!);
     return value;
   }

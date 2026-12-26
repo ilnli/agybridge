@@ -242,7 +242,7 @@ export class BrokerSession extends EventEmitter {
       this.rpc=rpc;rpc.once('disconnected',()=>{if(this.rpc!==rpc)return;this.rpc=undefined;if(!this.closed)this.emit('disconnected');});return rpc;
     }).finally(()=>{this.opening=undefined;});
   }
-  async request<T=any>(method:string,params:unknown={},options:{timeout?:number;mutation?:boolean;signal?:AbortSignal}={}):Promise<T>{
+  async request<T=any>(method:string,params:unknown={},options:{timeout?:number;mutation?:boolean;signal?:AbortSignal;beforeSend?:()=>void}={}):Promise<T>{
     return(await this.connect()).request<T>(method,params,{...options,timeout:brokerRequestTimeout(method,options.timeout)});
   }
   close():void{this.closed=true;this.rpc?.close();this.rpc=undefined;}
@@ -327,7 +327,7 @@ export function localRpcServer(secret:string,handler:(method:string,params:unkno
 
 export type BrokerListener={close:()=>Promise<void>;identity?:BrokerEndpointIdentity};
 
-export async function listenBroker(home:string,handler:(method:string,params:unknown)=>Promise<unknown>,address=ipcAddress(home),owner?:BrokerOwner,reclaimVacantWorker=false):Promise<BrokerListener>{
+export async function listenBroker(home:string,handler:(method:string,params:unknown,socket?:net.Socket)=>Promise<unknown>,address=ipcAddress(home),owner?:BrokerOwner,reclaimVacantWorker=false):Promise<BrokerListener>{
   const server=localRpcServer(ipcToken(home),handler),listen=(replace?:UnixSocketIdentity)=>server.listen(address,replace);
   try{await listen();}catch(error){
     if((error as NodeJS.ErrnoException).code!=='EADDRINUSE')throw error;

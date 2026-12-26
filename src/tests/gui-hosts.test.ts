@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  classifyAgyCliArgs,
   classifyAgyProcess,
   codexStartupArguments,
   isCodexProcess,
@@ -15,7 +16,7 @@ import { launchSource } from '../hosts/host-launch.js';
 import { isInteractiveCodexSource, daemonRegistration } from '../hosts/codex/codex-daemon.js';
 import { codexIdentity } from '../integration/mcp/server.js';
 import { agyToolReferenceDecision } from '../integration/hooks/agy-tool-references.js';
-import { windowKey } from '../integration/hooks/session-bindings.js';
+import { registrationWindow, windowKey } from '../integration/hooks/session-bindings.js';
 import { hook as runHook } from '../integration/hooks/hook-control.js';
 import { disabledMember } from '../broker/member-control.js';
 import { agyHome, codexHome } from '../shared/local-paths.js';
@@ -222,4 +223,33 @@ test('AGY hooks 支持 invoke_subagent Subagents[] nxref 展开与 call_mcp_tool
     toolCall:{id:'tc-2',name:'call_mcp_tool',args:{ServerName:'other_server',ToolName:'ping',Arguments:{}}},
   });
   assert.deepEqual(preOther,{decision:'allow'});
+});
+
+test('AGY 1.6.x 共享服务参数识别、sharedServer 会话隔离与 swarm brief nxref 展开',()=>{
+  assert.deepEqual(classifyAgyCliArgs(['agy','server']),{acp:false,sharedServer:true});
+  assert.deepEqual(classifyAgyCliArgs(['agy','--hub']),{acp:false,sharedServer:true});
+  assert.deepEqual(classifyAgyCliArgs(['agy','remote-control']),{acp:false,sharedServer:true});
+  assert.deepEqual(classifyAgyCliArgs(['agy','acp','--worker']),{acp:true,sharedServer:false});
+  assert.deepEqual(classifyAgyCliArgs(['agy','--model','server']),{acp:false,sharedServer:false});
+  assert.deepEqual(classifyAgyCliArgs(['agy','--','server','--hub']),{acp:false,sharedServer:false});
+
+  const configHome=agyHome();
+  const runtime={pid:process.pid,procStart:'shared-proc',acp:false,sharedServer:true};
+  const hook1=agyHookRegistration({hookEventName:'SessionStart',conversationId:'srv-1',workspacePaths:['/ws/one'],cwd:'/fallback'},runtime,configHome);
+  const hook2=agyHookRegistration({hookEventName:'SessionStart',conversationId:'srv-2',workspacePaths:[],cwd:''},runtime,configHome);
+  assert.equal(hook1.endpoint.nativeSession?.sharedServer,true);
+  assert.equal(hook1.cwd,'/ws/one');
+  assert.equal(hook2.cwdFallback,true);
+  const w1=registrationWindow(hook1)!,w2=registrationWindow(hook2)!;
+  assert.equal(w1.threadId,'srv-1');
+  assert.equal(w2.threadId,'srv-2');
+  assert.notEqual(windowKey(w1),windowKey(w2));
+
+  const mcp1=agyMcpIdentity({'antigravity.google/conversation_id':'srv-1'},'/fallback',runtime,configHome);
+  assert.equal(mcp1.registration.endpoint.nativeSession?.sharedServer,true);
+  assert.equal(registrationWindow(mcp1.registration)?.threadId,'srv-1');
+
+  const swarm=agyToolReferenceDecision('swarm',{brief:'核对 nxref:msg:m1 和字面 `nxref:msg:m2`'},text=>text.replace('nxref:msg:m1','EXPANDED_M1'));
+  assert.equal(swarm.decision,'allow');
+  assert.deepEqual((swarm as any).overwrite,{brief:'核对 EXPANDED_M1 和字面 `nxref:msg:m2`'});
 });

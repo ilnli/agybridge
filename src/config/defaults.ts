@@ -14,6 +14,7 @@ export const DEFAULT_CONFIG: BridgeConfig = {
   subagentSend: 'allow-verified',
   orchestratorMode: 'dual',
   codexSubagents: 'enabled',
+  routingProfile: 'default',
   questionTimeoutMs: 600000,
   syncTipMinutes: 30,
   contextTipTokens: [400000,600000,850000],

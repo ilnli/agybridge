@@ -6,6 +6,8 @@ export type PartnerRole = 'plan' | 'execute';
 export type PartnerRoleSelector = 'auto' | PartnerRole;
 export type CodexPlanSandbox = 'read-only' | 'host-default';
 export type CodexSubagentPolicy = 'enabled' | 'host';
+export type RoutingProfileMode = 'guided' | 'autonomous' | 'custom';
+export type RoutingProfileScope = 'global' | 'project' | 'pair';
 export interface ModelProfile {model?:string;effort?:string|number;serviceTier?:string}
 export type PartnerProfileSource='recommended'|'host'|'frozen';
 export type PeerState = 'ready' | 'busy' | 'needsHuman' | 'offline' | 'unknown' | 'paused' | 'starting';
@@ -76,7 +78,7 @@ export interface Peer {
 
 export interface CodexPermissionEvidence {sandbox?:string;approval?:PermissionClass;autoReview?:boolean}
 export interface Endpoint {
-  nativeSession?:{transcriptPath?:string;transcriptPathFallback?:boolean;interactive?:boolean;artifactsDir?:string;surface?:'cli'|'gui'};
+  nativeSession?:{transcriptPath?:string;transcriptPathFallback?:boolean;interactive?:boolean;artifactsDir?:string;surface?:'cli'|'gui';sharedServer?:boolean};
   modelObservation?:{sessionId:string;model:string|null;observedAt?:number};
   codexPermissionObservation?:FieldObservation<CodexPermissionEvidence>;
   peerId: string;
@@ -189,6 +191,7 @@ export interface BridgeConfig {
   codexAuthTokenEnv?: string;
   orchestratorMode: OrchestratorMode;
   codexSubagents: CodexSubagentPolicy;
+  routingProfile: string;
   partnerProfiles?: Partial<Record<Host, ModelProfile & {source?:PartnerProfileSource}>> & {
     codexPlan?: ModelProfile & {sandbox?:CodexPlanSandbox};
     codexExecute?: ModelProfile;

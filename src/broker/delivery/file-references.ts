@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { markdownInline, markdownProse, trimTrailingPunctuation } from './markdown-spans.js';
 
 export interface FileReference { path:string; start?:number; end?:number }
-export type DeliveryMessage = Message & { hint?:string;notice?:boolean;noticeSource?:string;beforeSubmit?:(deadline?:number)=>Promise<boolean>;senderSnapshot?:()=>Peer };
+export type DeliveryMessage = Message & { hint?:string;notice?:boolean;noticeSource?:string;routingNotice?:string;beforeSubmit?:(deadline?:number)=>Promise<boolean>;senderSnapshot?:()=>Peer };
 
 function unsafeWindowsPath(value:string):boolean{
   const windows=value.replaceAll('/','\\');

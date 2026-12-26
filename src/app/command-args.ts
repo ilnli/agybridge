@@ -87,6 +87,10 @@ export const COMMAND_HELP_SPECS:Record<string,CommandHelpSpec>={
     valueFlags:['--model','--effort','--service-tier',...TARGET_FLAGS],
     usage:'用法：agybridge partner-profile codex|agy [目标] [--model <模型>] [--effort <推理强度>] [--service-tier <档位>] [--reset] [--json]\n  查看或修改后台搭档的模型、推理强度和服务档位\n  --help / -h：只显示帮助\n',
   },
+  routing:{
+    valueFlags:['--pair','--member','--session','--title','--summary','--mode','--extends','--agy','--codex','--shared','--text','--file'],
+    usage:'用法：agybridge routing [list | show [name] | use <name> | save <name> [描述] | reset | delete <name>] [选项]\n  作用域：--global（默认）| --project [dir] | --pair/--member/--session <id>\n  保存选项：--title --summary --mode guided|autonomous|custom --extends <name> --agy/--codex/--shared <条款> --text <描述> --file <md> --repo --use\n  查看选项：--json\n  --help / -h：只显示帮助\n',
+  },
   broker:{
     usage:'用法：agybridge broker status|stop|restart\n  查看、停止或重启后台协调器；停止后客户端仍可按需启动\n  --help / -h：只显示帮助\n',
   },
@@ -116,6 +120,17 @@ export function guardCommandArgs(command:string|undefined,args:readonly string[]
     const first=args[0];
     if(first==='--help'||first==='-h'||args.length===2&&['list','get','set','unset'].includes(first??'')&&(args[1]==='--help'||args[1]==='-h'))
       return{help:CONFIG_USAGE};
+    return{};
+  }
+  if(command==='routing'){
+    const spec=COMMAND_HELP_SPECS.routing!;
+    if(args.length===0)return{};
+    const valueFlags=new Set(spec.valueFlags??[]);
+    for(let i=0;i<args.length;i++){
+      const arg=args[i]!;
+      if(arg==='--help'||arg==='-h')return{help:spec.usage};
+      if(valueFlags.has(arg)&&args[i+1]!==undefined)i++;
+    }
     return{};
   }
   const spec=COMMAND_HELP_SPECS[command];

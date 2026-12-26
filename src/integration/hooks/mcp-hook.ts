@@ -6,6 +6,30 @@ import { delay } from '../../shared/time.js';
 export const CODEX_HOOK_TOOL='agybridge_hook';
 const HOOK_BUDGET_MS=9000;
 
+function toolHealth(response:Record<string,unknown>){
+  const result:Record<string,unknown>={};
+  for(const key of ['exit_code','exitCode','isError','is_error','status']){
+    const value=response[key];
+    if(typeof value==='number'||typeof value==='boolean'||typeof value==='string'&&value.length<=128)result[key]=value;
+  }
+  const error=response.error;
+  if(error&&typeof error==='object'){
+    const {code,message}=error as Record<string,unknown>;
+    result.error={
+      ...(typeof code==='string'&&code.length<=128?{code}:{}),
+      ...(typeof message==='string'&&message.length<=8192?{message}:{}),
+    };
+  }else if(error)result.error=true;
+  return result;
+}
+
+export function trimCodexHookInput(event:Record<string,unknown>):Record<string,unknown>{
+  const toolName=typeof event.tool_name==='string'?event.tool_name:undefined;
+  if(!toolName||/(?:receive|read)_messages$/.test(toolName))return event;
+  const {tool_input:_input,tool_response:response,...context}=event;
+  return response&&typeof response==='object'?{...context,tool_response:toolHealth(response as Record<string,unknown>)}:context;
+}
+
                                           
 export class McpHook {
   private unhealthy=false;
@@ -37,7 +61,7 @@ export class McpHook {
       for(let attempt=0;;attempt++){
         const timeout=remaining();
         let reply;
-        try{reply=await this.connection.request('hook.client.mcp',{hook_pid:process.pid,config_home:codexHome(),cwd:process.cwd(),started_at:began,elapsed_ms:Date.now()-began,thread_id:threadId,...(mcpForm===undefined?{}:{mcp_form:mcpForm}),input},{timeout,mutation:true});}
+        try{reply=await this.connection.request('hook.client.mcp',{hook_pid:process.pid,config_home:codexHome(),cwd:process.cwd(),started_at:began,elapsed_ms:Date.now()-began,thread_id:threadId,...(mcpForm===undefined?{}:{mcp_form:mcpForm}),input:trimCodexHookInput(event)},{timeout,mutation:true});}
         catch(error){
           const detail=error as {code?:string;uncertain?:boolean};
           if(detail.code!=='starting'||detail.uncertain!==false)throw error;

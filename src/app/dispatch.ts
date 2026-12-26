@@ -144,6 +144,13 @@ export async function dispatchCommand(command:string|undefined,args:string[]):Pr
       print(await configurationCommand(bridgeHome(),args));
       break;
     }
+    case 'routing':{
+      const {bridgeHome}=await import('../shared/local-paths.js');
+      const {formatRoutingCommandResult,routingCommand}=await import('./commands/routing-command.js');
+      const result=await routingCommand(bridgeHome(),args);
+      if(args.includes('--json'))print(result);else process.stdout.write(formatRoutingCommandResult(result));
+      break;
+    }
     case 'pair':{
       const {pairCommand}=await import('./commands/pair-command.js');
       await pairCommand(args);

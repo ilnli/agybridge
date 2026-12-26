@@ -1,6 +1,8 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { ROUTING_PROFILE_TOOL, routingProfileSchema } from '../../config/routing-profiles.js';
 import { VERSION } from '../../version.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { McpStdioTransport } from './stdio-transport.js';
+import { CodexStartup } from './codex-startup.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, RootsListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { z } from 'zod';
@@ -28,7 +30,7 @@ import { READ_MESSAGES_TOOL, readMessagesSchema } from '../../broker/delivery/me
 import { disabledMember, memberOffResultFor, MEMBER_CONTROL_TOOL, type MemberContext } from '../../broker/member-control.js';
 import { classifyCodexPermission, codexMetadataEvidence } from '../../hosts/codex/codex-permission.js';
 import { RECOVER_PARTNER_TOOL, recoverPartnerSchema } from '../../broker/recovery/managed-recovery.js';
-import { PARTNER_PROFILE_TOOL, modelProfileSchema, partnerProfileAction } from '../../broker/profiles/partner-profile.js';
+import { PARTNER_PROFILE_TOOL, modelProfileEffortJson, modelProfileSchema, partnerProfileAction } from '../../broker/profiles/partner-profile.js';
 import { CODEX_HOOK_TOOL, McpHook } from '../hooks/mcp-hook.js';
 
 export const WAIT_PARTNER_TOOL={
@@ -61,6 +63,7 @@ export const CONSULT_PARTNER_TOOL={
 
 export const MESSAGE_TOOLS=[
   PARTNER_PROFILE_TOOL,
+  ROUTING_PROFILE_TOOL,
   RECOVER_PARTNER_TOOL,
   MEMBER_CONTROL_TOOL,
   READ_MESSAGES_TOOL,
@@ -68,7 +71,7 @@ export const MESSAGE_TOOLS=[
   {name:'status',description:'partner/link state + needs-human flags; doesnt wake partner',inputSchema:{type:'object' as const,properties:{},additionalProperties:false},annotations:{readOnlyHint:true,openWorldHint:false}},
   {name:'receive_messages',description:'fetch pending partner msgs; call when an agybridge notice says msgs await pickup; otherwise msgs arrive on their own, no polling',inputSchema:{type:'object' as const,properties:{},additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}},
   {name:'choose_partner',description:'open native partner picker when user wants to pair, switch, or unpair; user chooses; does not commit a choice automatically',inputSchema:{type:'object' as const,properties:{},additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}},
-  {name:'select_partner',description:'commit user\'s explicit partner choice only; never choose yourself. pass selection_id + key (choose), or action: create/adopt/wait/unpair/cancel. create may include model + effort for new owned partner',inputSchema:{type:'object' as const,properties:{selection_id:{type:'string'},key:{type:'string'},action:{type:'string',enum:['choose','create','adopt','wait','unpair','cancel']},model:{type:'string'},effort:{anyOf:[{type:'string'},{type:'number',minimum:0}]}},required:['selection_id'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}},
+  {name:'select_partner',description:'commit user\'s explicit partner choice only; never choose yourself. pass selection_id + key (choose), or action: create/adopt/wait/unpair/cancel. create may include model + effort for new owned partner',inputSchema:{type:'object' as const,properties:{selection_id:{type:'string'},key:{type:'string'},action:{type:'string',enum:['choose','create','adopt','wait','unpair','cancel']},model:{type:'string'},effort:modelProfileEffortJson},required:['selection_id'],additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false}},
 ];
 
 const ALWAYS_LOAD_AGY=new Set(['send_message','consult_partner','wait_partner','receive_messages','status','ask','answer_question','choose_partner','select_partner']);
@@ -84,8 +87,9 @@ function agyToolWithOrchestratorArgs<T extends {name:string;inputSchema:{type:'o
 
 function agyTools(){
   return [...MESSAGE_TOOLS,CONSULT_PARTNER_TOOL,WAIT_PARTNER_TOOL,ASK_TOOL,ANSWER_TOOL,CONFIGURATION_TOOL,CHECKPOINT_TOOL].map(raw=>{
-    const tool=agyToolWithOrchestratorArgs(raw as {name:string;inputSchema:{type:'object';properties:Record<string,unknown>;required?:readonly string[];additionalProperties?:boolean}});
-    return ALWAYS_LOAD_AGY.has(tool.name)?{...tool,_meta:{...('_meta'in tool?(tool as {_meta?:Record<string,unknown>})._meta:{}),'antigravity/alwaysLoad':true}}:tool;
+    const tool=agyToolWithOrchestratorArgs(raw as {name:string;inputSchema:{type:'object';properties:Record<string,unknown>;required?:readonly string[];additionalProperties?:boolean};annotations?:Record<string,unknown>});
+    const adjusted=tool.name==='receive_messages'?{...tool,annotations:{...tool.annotations,readOnlyHint:true}}:tool;
+    return ALWAYS_LOAD_AGY.has(adjusted.name)?{...adjusted,_meta:{...('_meta'in adjusted?(adjusted as {_meta?:Record<string,unknown>})._meta:{}),'antigravity/alwaysLoad':true}}:adjusted;
   });
 }
 
@@ -128,8 +132,8 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
     },()=>undefined).finally(()=>{mcpRootsQuery=undefined;});
     return await mcpRootsQuery;
   };
-  const resolveAgyCwd=async(runtime:{cwd?:string;gui?:boolean}):Promise<{cwd:string;cwdFallback?:true}>=>{
-    if(runtime.gui){
+  const resolveAgyCwd=async(runtime:{cwd?:string;gui?:boolean;sharedServer?:boolean}):Promise<{cwd:string;cwdFallback?:true}>=>{
+    if(runtime.gui||runtime.sharedServer){
       const rooted=await queryMcpRoot();
       if(rooted)return{cwd:rooted};
       return{cwd:process.cwd(),cwdFallback:true};
@@ -151,18 +155,8 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
   };
   let bridgeRuntime:Promise<{pid:number;procStart:string}>|undefined;
   const bridgeIdentity=()=>bridgeRuntime??=processIdentity(process.pid).then(native=>({pid:native.pid,procStart:native.startedAt}));
-  let startupRegistered=host!=='codex',starting:Promise<void>|undefined,locallyDisabled=false;
+  const codexStartup=host==='codex'?new CodexStartup({connection,runtime:codexRuntime,bridge:bridgeIdentity}):undefined;
   let localContext:MemberContext|undefined;
-  const registerStartup=()=>starting??=(async()=>{
-    try{
-      const native=await(codexRuntime??=codexProcessIdentity());
-      localContext={host,...native,sessionId:native.resumeSessionId,configHome:codexHome()};
-      if(disabledMember(bridgeHome(),localContext)){locallyDisabled=true;startupRegistered=true;return;}
-      if(!native.appServer)await brokerCall('window.pending',{window:{host:'codex',configHome:codexHome(),pid:native.pid,procStart:native.procStart},cwd:process.cwd(),...(native.resumeSessionId?{sessionId:native.resumeSessionId}:{}),bridge:await bridgeIdentity()},{mutation:true});
-      startupRegistered=true;
-    }catch(error){codexRuntime=undefined;process.stderr.write('agybridge 启动窗口登记：'+(error instanceof Error?error.message:String(error))+'\n');}
-  })().finally(()=>{starting=undefined;});
-  if(!startupRegistered)await registerStartup();
   const captured=new Set<string>();
   const capture=async(sessionId:string,native:{pid:number;procStart:string})=>{
     if(captured.has(sessionId))return;captured.add(sessionId);
@@ -170,9 +164,22 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
     catch(error){process.stderr.write('agybridge 启动环境登记：'+(error instanceof Error?error.message:String(error))+'\n');}
   };
   let reconnect:NodeJS.Timeout|undefined,maintenance:Promise<void>|undefined,retries=0;
-  const schedule=()=>{if(closing||reconnect||maintenance)return;reconnect=setTimeout(()=>{reconnect=undefined;void maintain();},Math.min(30000,1000*2**Math.min(retries++,5)));reconnect.unref();};
-  const maintain=()=>maintenance??=(async()=>{if(localContext)locallyDisabled=!!disabledMember(bridgeHome(),localContext);if(locallyDisabled)return;try{await connection.connect();if(!startupRegistered)await registerStartup();if(startupRegistered)retries=0;}catch{}})().finally(()=>{maintenance=undefined;if(!closing&&!locallyDisabled&&(!connection.connected||!startupRegistered))schedule();});
-  connection.on('disconnected',()=>{startupRegistered=host!=='codex';schedule();});void maintain();
+  const needsMaintain=()=>!closing&&(!connection.connected||!!codexStartup&&!codexStartup.ready);
+  const schedule=()=>{if(closing||reconnect||maintenance||!needsMaintain())return;reconnect=setTimeout(()=>{reconnect=undefined;void maintain();},Math.min(30000,1000*2**Math.min(retries++,5)));reconnect.unref();};
+  const maintain=()=>maintenance??=(async()=>{
+    try{
+      if(codexStartup){
+        const started=await codexStartup.ensure();
+        if(!started.disabled||started.native.appServer)retries=0;
+      }else{
+        if(localContext&&disabledMember(bridgeHome(),localContext))return;
+        await connection.connect();retries=0;
+      }
+    }catch(error){
+      if(codexStartup)process.stderr.write('agybridge 启动窗口登记：'+(error instanceof Error?error.message:String(error))+'\n');
+    }
+  })().finally(()=>{maintenance=undefined;if(needsMaintain())schedule();});
+  connection.on('disconnected',()=>{codexStartup?.disconnected();schedule();});
   server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:host==='codex'?[...MESSAGE_TOOLS,ASK_TOOL,ANSWER_TOOL,CONFIGURATION_TOOL,CHECKPOINT_TOOL]:agyTools()}));
   server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{
     const sending=request.params.name==='send_message'||request.params.name==='consult_partner';
@@ -191,18 +198,17 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
       if(request.params.name==='set_enabled'&&(request.params.arguments as {enabled?:boolean}|undefined)?.enabled===true)throw new BridgeError('member_enable_human_required','开启必须由用户亲自输入 agybridge on，或在独立终端运行 agybridge on <宿主> --member <成员 ID>。');
       let actor:Actor;
       if(host==='codex'){
-        const nativeRuntime=await(codexRuntime??=codexProcessIdentity());
+        const meta=(request.params._meta??{}) as Record<string,unknown>;
+        const {native:nativeRuntime}=await codexStartup!.forTool(meta.threadId,extra.signal);
         const {cwd,cwdFallback}=await resolveCodexCwd(nativeRuntime);
-        const boundaryStartedAt=Date.now(),identity=codexIdentity((request.params._meta??{}) as Record<string,unknown>,cwd,nativeRuntime);
+        const boundaryStartedAt=Date.now(),identity=codexIdentity(meta,cwd,nativeRuntime);
         if(cwdFallback)identity.registration.cwdFallback=true;
         const disabled=disabledMember(bridgeHome(),{host,sessionId:identity.actor.sessionId,...nativeRuntime,configHome:codexHome()});
-        localContext={host,sessionId:identity.actor.sessionId,...nativeRuntime,configHome:codexHome()};
         if(disabled){
           codexPartnerActor(identity.actor,{id:disabled.peerId,kind:identity.registration.kind});
-          locallyDisabled=true;if(request.params.name!=='status')return off({host,id:disabled.peerId});
+          if(request.params.name!=='status')return off({host,id:disabled.peerId});
           actor={...identity.actor,memberId:disabled.peerId,sessionId:disabled.sessionId!};
         }else{
-          locallyDisabled=false;
           identity.registration.boundaryStartedAt=boundaryStartedAt;
           identity.registration.endpoint.bridge=await bridgeIdentity();
           const registered=await registerMcpIdentity<{id:string;enabled?:boolean;kind?:Peer['kind'];binding?:Actor['binding']}>(connection,'mcp.register',identity.registration);
@@ -219,15 +225,14 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
         localContext={host:'agy',sessionId:identity.actor.sessionId,pid:runtime.pid,procStart:runtime.procStart,configHome};
         const disabled=disabledMember(bridgeHome(),localContext);
         if(disabled){
-          locallyDisabled=true;if(request.params.name!=='status')return off({host:'agy',id:disabled.peerId});
+          if(request.params.name!=='status')return off({host:'agy',id:disabled.peerId});
           actor={host:'agy',sessionId:disabled.sessionId!,memberId:disabled.peerId,callId:randomUUID()};
         }else{
-          locallyDisabled=false;
           identity.registration.endpoint.bridge=await bridgeIdentity();
           const agyLs=extractAgyLsConnection(process.env);
           const registered=await registerMcpIdentity<{id:string;enabled?:boolean;binding?:Actor['binding']}>(connection,'mcp.register',{...identity.registration,...(agyLs?{agyLs}:{})});
           if(registered.enabled===false)return off({host:'agy',id:registered.id});
-          if(!runtime.gui)await capture(identity.actor.sessionId,{pid:runtime.pid,procStart:runtime.procStart});
+          if(!runtime.gui&&!runtime.sharedServer)await capture(identity.actor.sessionId,{pid:runtime.pid,procStart:runtime.procStart});
           actor={...identity.actor,memberId:registered.id,...(registered.binding?{binding:registered.binding}:{})};
         }
       }
@@ -235,7 +240,7 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
       const agyRoleArg=z.enum(['auto','plan','execute']),agyPhaseArg=z.enum(['plan','execute']);
       const profileFields={...modelProfileSchema.shape,...(host==='agy'?{service_tier:z.string().min(1).optional()}:{})};
       switch(request.params.name){
-        case'set_enabled':{const args=z.object({target:z.enum(['self','partner']),enabled:z.boolean(),user_requested:z.literal(true)}).strict().parse(request.params.arguments);value=await brokerCall('member.switch',{actor,...args},{mutation:true});if(args.target==='self'&&args.enabled)locallyDisabled=false;break;}
+        case'set_enabled':{const args=z.object({target:z.enum(['self','partner']),enabled:z.boolean(),user_requested:z.literal(true)}).strict().parse(request.params.arguments);value=await brokerCall('member.switch',{actor,...args},{mutation:true});break;}
         case'read_messages':value=await brokerCall('messages.read',{actor,...readMessagesSchema.parse(request.params.arguments)});break;
         case'checkpoint':value=await brokerCall('checkpoint',{actor,input:request.params.arguments},{mutation:true});break;
         case'recover_partner':{const input=recoverPartnerSchema.parse(request.params.arguments??{});value=await brokerCall('partner.recover',{actor,...input},{mutation:input.action==='retry'||input.action==='recycle',timeout:input.action==='recycle'?75000:45000});break;}
@@ -282,6 +287,7 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
         case'choose_partner':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional()}):z.object({})).strict().parse(request.params.arguments??{});value=await brokerCall('pair.code',{actor,...args},{mutation:true});value=await elicitPartner(server,value,(method,params)=>brokerCall(method,{actor,...params},{mutation:['pair.selection.commit','pair.selection.resolve'].includes(method)}),{signal:extra.signal,relatedRequestId:extra.requestId,timeout:600000});break;}
         case'select_partner':{const {service_tier,...args}=z.object({selection_id:z.string(),key:z.string().optional(),action:z.enum(['choose','create','adopt','wait','unpair','cancel']).optional(),...profileFields}).strict().parse(request.params.arguments) as Record<string,any>;value=await brokerCall('pair.selection.commit',{actor,...args,...(service_tier!==undefined?{serviceTier:service_tier}:{})},{mutation:true});break;}
         case'partner_profile':{const {service_tier,...args}=z.object({...profileFields,action:partnerProfileAction,change_id:z.string().uuid().optional(),...(host==='agy'?{partner_role:agyRoleArg.optional()}:{})}).strict().parse(request.params.arguments??{}) as Record<string,any>;value=await brokerCall('partner.profile',{actor,...args,...(service_tier!==undefined?{serviceTier:service_tier}:{})},{mutation:args.action!=='get'});break;}
+        case'routing_profile':{const input=routingProfileSchema.parse(request.params.arguments??{action:'get'});value=await brokerCall('routing.profile',{actor,input},{mutation:!['get','list','show'].includes(input.action)});break;}
         case'status':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional(),phase:agyPhaseArg.optional()}):z.object({})).strict().parse(request.params.arguments??{});value=await brokerCall('status',{actor,model_view:true,...args});break;}
         case'receive_messages':{const args=(host==='agy'?z.object({partner_role:agyRoleArg.optional()}):z.object({})).strict().parse(request.params.arguments??{}) as {partner_role?:z.infer<typeof agyRoleArg>};value=await brokerCall('receive',args.partner_role?{actor,partner_role:args.partner_role}:actor,{mutation:true});break;}
         default:throw new BridgeError('unknown_tool','未知的搭档工具。');
@@ -305,7 +311,7 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
       return result(detail,true);
     }
   });
-  const transport=options.transport??new StdioServerTransport(),onEnd=()=>{void server.close();};
+  const transport:Transport=options.transport??new McpStdioTransport(host);
   const send=transport.send.bind(transport);
   transport.send=async(message,sendOptions)=>{
     try{
@@ -313,8 +319,8 @@ export async function serveMcp(host:Host,options:{connection?:BrokerSession;tran
       if('id'in message&&message.id!==undefined){const receipt=hookReceipts.get(message.id);hookReceipts.delete(message.id);if(receipt&&'result'in message)hooks.acknowledge(receipt);}
     }catch(error){if('id'in message&&message.id!==undefined)hookReceipts.delete(message.id);throw error;}
   };
-  if(!options.transport)process.stdin.once('end',onEnd);
-  server.onclose=()=>{closing=true;clearTimeout(reconnect);hooks.close();hookReceipts.clear();connection.close();process.stdin.off('end',onEnd);};
+  server.onclose=()=>{closing=true;codexStartup?.close();clearTimeout(reconnect);hooks.close();hookReceipts.clear();connection.close();};
   await server.connect(transport);
+  if(!closing)void maintain();
   return server;
 }

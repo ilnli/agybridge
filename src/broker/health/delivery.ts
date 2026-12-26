@@ -132,8 +132,11 @@ export class DeliveryHealth {
     this.storage.transaction(()=>{
       const key=deliveryHealthKey(pairId,recipientId),value=this.storage.setting<DeliveryIncident>(key),notice=value?.notices.find(n=>n.id===id&&!n.admitted&&(n.state==='pending'||n.state==='sending'||waitingIdle(n)));
       if(notice){
+        const revision=notice.revision,previous=JSON.stringify({...notice,revision:undefined});
         if(notice.state==='denied'){notice.state='pending';delete notice.error;delete notice.claimedAt;}
-        notice.message=message;notice.scope=scope;if(factKey!==undefined)notice.factKey=factKey;if(fields)Object.assign(notice,fields);notice.revision=(notice.revision??0)+1;this.storage.setSetting(key,value);
+        notice.message=message;notice.scope=scope;if(factKey!==undefined)notice.factKey=factKey;if(fields)Object.assign(notice,fields);
+        if(JSON.stringify({...notice,revision:undefined})===previous){notice.revision=revision;return;}
+        notice.revision=(revision??0)+1;this.storage.setSetting(key,value);
       }
     });
   }

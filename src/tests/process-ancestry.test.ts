@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseProcProcess, psEnvironment, readPosixAncestry } from '../process/posix/posix-process.js';
+import { parseProcProcess, psEnvironment, psPidsOutOfRange, readPosixAncestry } from '../process/posix/posix-process.js';
 import { windowsAncestry, type ProcessAncestry } from '../process/process.js';
 import { verifyStopAncestry } from '../process/process-stop.js';
 import {BridgeError} from '../shared/errors.js';
@@ -93,7 +93,7 @@ test('Darwin 映像补读后仍核验代次，单个 PID 退出和超时都不�
       return{stdout:`8 1 S Sat Jan  3 12:00:0${reads===3&&mode==='generation'?1:0} 2026 ${args.includes('pid=,ppid=,stat=,lstart=,ucomm=')?'claude.exe':'后台标题'}`};
     }};
     if(mode==='exit'){const value=await readPosixAncestry(8,1,performance.now()+1000,io);assert.equal(value.reason,'missing');assert.deepEqual(value.ancestors,[]);}
-    else await assert.rejects(readPosixAncestry(8,1,performance.now()+1000,io),mode==='generation'?{code:'process_identity_unknown'}:{killed:true});
+    else await assert.rejects(readPosixAncestry(8,1,performance.now()+1000,io),mode==='generation'?{code:'process_identity_unknown'}:{code:'timeout'});
   }
 });
 
@@ -140,4 +140,22 @@ test('Linux 深链核验保留退出前缀、终止于僵尸或已回收父项�
     assert.equal(value.complete,true);assert.equal(value.ancestors.length,mode==='last-reparent'?2:1);
     if(mode==='reparent')assert.equal(value.ancestors[0]?.parentPid,1);
   }
+});
+
+test('Darwin ps 超时转换为 BridgeError(timeout)，且 PID 越界仅忽略无效项',async()=>{
+  assert.deepEqual(psPidsOutOfRange('ps: process id too large: 9999999999\nps: process id too large: 42', [9999999999,8]),[9999999999]);
+  let calls=0;
+  const io={platform:'darwin' as const,stat:missing,image:missing,ps:async(_binary:string,args:string[])=>{
+    calls++;
+    const p=args[args.indexOf('-p')+1]!;
+    if(p.includes('9999999999'))throw Object.assign(Error('ps failed'),{code:1,stderr:'ps: process id too large: 9999999999\n',stdout:''});
+    if(p==='8')return{stdout:'8 9999999999 S Sat Jan  3 12:00:00 2026 /opt/node\n'};
+    return{stdout:''};
+  }};
+  const result=await readPosixAncestry(8,4,performance.now()+1000,io);
+  assert.equal(result.complete,true);
+  assert.equal(result.reason,'parent_missing');
+  assert.deepEqual(result.ancestors.map(row=>row.pid),[8]);
+  assert.equal(calls,2);
+  await assert.rejects(readPosixAncestry(8,1,performance.now()+1000,{platform:'darwin',stat:missing,image:missing,ps:async()=>{throw Object.assign(Error('killed'),{killed:true,signal:'SIGTERM'});}}),{code:'timeout'});
 });

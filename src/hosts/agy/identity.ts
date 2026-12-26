@@ -164,7 +164,7 @@ export function detectAgySubagentLineage(options:{
 export function agyMcpIdentity(
   meta:Record<string,unknown>,
   cwd=process.cwd(),
-  runtime:{pid:number;procStart:string;acp?:boolean;gui?:boolean}={pid:process.ppid,procStart:''},
+  runtime:{pid:number;procStart:string;acp?:boolean;gui?:boolean;sharedServer?:boolean}={pid:process.ppid,procStart:''},
   configHome=agyHome(),
 ):{actor:Actor;registration:RegisterInput}{
   const conversationId=typeof meta['antigravity.google/conversation_id']==='string'&&meta['antigravity.google/conversation_id']
@@ -210,7 +210,7 @@ export function agyMcpIdentity(
         configHome,
         questionSupport:true,
         processKind:runtime.acp?'app-server':'foreground',
-        nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp,...(runtime.gui?{surface:'gui' as const}:{})},
+        nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp,...(runtime.gui?{surface:'gui' as const}:{}),...(runtime.sharedServer?{sharedServer:true as const}:{})},
       },
     },
   };
@@ -218,7 +218,7 @@ export function agyMcpIdentity(
 
 export function agyHookRegistration(
   input:Record<string,unknown>,
-  runtime:{pid:number;procStart:string;acp?:boolean;gui?:boolean;cwd?:string},
+  runtime:{pid:number;procStart:string;acp?:boolean;gui?:boolean;sharedServer?:boolean;cwd?:string},
   configHome=agyHome(),
 ):RegisterInput{
   const conversationId=typeof input.conversationId==='string'&&input.conversationId
@@ -230,7 +230,7 @@ export function agyHookRegistration(
   const workspaces=Array.isArray(input.workspacePaths)?input.workspacePaths.filter((item):item is string=>typeof item==='string'&&item.length>0):[];
   const inputCwd=typeof input.cwd==='string'&&input.cwd?input.cwd:undefined;
   let cwd:string,cwdFallback=false;
-  if(runtime.gui){
+  if(runtime.gui||runtime.sharedServer){
     const resolved=workspaces[0]??inputCwd;
     if(resolved)cwd=resolved;
     else{cwd=process.cwd();cwdFallback=true;}
@@ -271,7 +271,7 @@ export function agyHookRegistration(
       configHome,
       questionSupport:true,
       processKind:runtime.acp?'app-server':'foreground',
-      nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp,...(runtime.gui?{surface:'gui' as const}:{})},
+      nativeSession:{transcriptPath,artifactsDir,interactive:!runtime.acp,...(runtime.gui?{surface:'gui' as const}:{}),...(runtime.sharedServer?{sharedServer:true as const}:{})},
     },
   };
 }

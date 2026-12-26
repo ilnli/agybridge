@@ -36,6 +36,7 @@ import { updateBroker, type BrokerUpdate } from './setup-broker.js';
 import { activeRuntime, fileHashes, pluginFileHashes, ownsRuntime, pointerDetails, pruneRuntimes, publishSource, runtimeEntriesChanged, runtimeManifest, stageRuntime, verifyPublish, type InstallReceipt } from './runtime-install.js';
 import { managedMarker } from './installation.js';
 import { platformCompatibility, versionCompatibility, requireCodexVersion } from './compatibility.js';
+import { supportedNode } from './node-runtime.js';
 import { hostControlFailure } from '../hosts/host-control.js';
 import { commitActivation, commitCache, recoverSetup, repairCodexCache } from './setup-journal.js';
 import { pruneRetainedCodexCaches, recoverRetainedCaches, withRetainedCodexCaches } from './plugin-cache-retention.js';
@@ -246,7 +247,7 @@ export function updateGuidance(reloadRequired:Record<Host,boolean>,hookTrustRequ
   const next=serviceNotSwitched
     ?[serviceNotSwitched.nextStep??'协调器切换结果还没确认，请重新运行 agybridge update 完成切换；会话和消息记录都保留着。']
     :[
-    ...(reloadRequired.agy?['已打开的 AGY 窗口：空闲时退出后用 agy --conversation <会话ID> 恢复，或新开 AGY 窗口即可加载新版插件与 MCP 工具。']:[]),
+    ...(reloadRequired.agy?['已打开的 AGY 窗口：空闲时退出后用 agy --conversation <会话ID> 恢复，或新开 AGY 窗口即可加载新版插件与 MCP 工具。若 AGY 1.6.2+ 的 /plugin 提示审核 hooks，请按 y/Y 确认启用。']:[]),
     ...(trust?[trust]:[]),
     ...(reloadRequired.codex?codexReloadSteps(codexTargets,hookTrustRequired!==false,codexPluginChanged):[]),
   ];
@@ -297,7 +298,7 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
   const services=servicesFor(home,input,installationConfig),root=path.join(home,'marketplace');
   if(pending?.binDirectory===null)services.binDirectories=[];
   if(options.prepareOnly){if(options.dryRun)return{dryRun:true,actions:[`生成 ${root} 下的插件文件`],notice:'未写入文件。'};return{prepared:true,marketplace:await preparePlugins(home),notice:'只生成 agybridge 自有插件文件，没有修改两家 CLI 配置。'};}
-  if(!/^(24|25|26)\./.test(services.nodeVersion))throw new BridgeError('node_version',`需要 Node.js 24～26（当前 ${services.nodeVersion}），未执行安装。`);
+  if(!supportedNode(services.nodeVersion))throw new BridgeError('node_version',`需要 Node.js 24 或更高版本（当前 ${services.nodeVersion}），未执行安装。`);
   try{await import('node:sqlite');}catch{throw new BridgeError('sqlite_missing','当前 Node.js 不支持 node:sqlite，未执行安装。');}
   if(!existsSync(services.entry))throw new BridgeError('runtime_missing','没有找到构建好的运行文件；请先运行 npm run build:publish，或用 --from 指定一个 publish 目录。');
   const installationFailure=(host:Host,error:unknown)=>{
@@ -431,7 +432,14 @@ async function setupInner(options:NonNullable<Parameters<typeof setup>[0]>,input
       const directories=[...new Set(homes.flatMap(directory=>installedCacheDirectories(directory,'agy')))];
       if(!directories.length)throw new BridgeError('installed_cache_missing','agy 没有可核验的 agybridge 插件目录；安装记录保留，可重新执行 setup 修复。');
       for(const directory of directories){
-        await commitCache(home,'agy',cacheHostHome(directory,'agy'),preparedDir,directory,services.checkpoint);
+        for(let attempt=0;;attempt++)try{
+          await commitCache(home,'agy',cacheHostHome(directory,'agy'),preparedDir,directory,services.checkpoint);
+          break;
+        }catch(error){
+          const code=(error as NodeJS.ErrnoException).code;
+          if(process.platform!=='win32'||!['EBUSY','EPERM','EACCES'].includes(code??'')||attempt>=5)throw error;
+          await delay(100*2**attempt);
+        }
       }
       const observedAt=new Date().toISOString(),cacheInventory=directories.map(directory=>({host:'agy' as const,directory,nativeVersion:installed[0]?.version??null,observedAt}));
       updates.push({host:'agy',mode,paths:directories,contentChanged:reloadRequired.agy,cacheVersions:cacheInventory.map(value=>({...value,cacheVersion:targetVersion,nativeInventoryLag:value.nativeVersion!==null&&value.nativeVersion!==targetVersion}))});

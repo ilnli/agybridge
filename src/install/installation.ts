@@ -7,6 +7,7 @@ import {CLI_PATH} from '../shared/package-location.js';
 import {BridgeError} from '../shared/errors.js';
 import { persistentEnvironment, temporaryPath } from '../process/environment.js';
 import { windowsNodeDiscovery } from './node-runtime.js';
+import { windowsPowerShell } from '../shared/windows-tools.js';
 import { atomicWriteText } from '../storage/atomic-file.js';
 import type { Host } from '../types.js';
 
@@ -81,8 +82,9 @@ const runtime=JSON.parse(fs.readFileSync(path.join(__dirname,'runtime.json'),'ut
 const node=fs.existsSync(runtime.node)?runtime.node:process.execPath;
 const native=file=>{const value=fs.realpathSync.native(file);return process.platform==='win32'?value.toLowerCase():value;};
 const sameNode=native(node)===native(process.execPath);
-if(sameNode&&!/^(24|25|26)\\./.test(process.versions.node))throw new Error('agybridge 需要 Node.js 24～26；请安装兼容版本后运行 bin/agybridge.cjs update。');
+if(sameNode&&Number(process.versions.node.split('.')[0])<24)throw new Error('agybridge 需要 Node.js 24 或更高版本；请安装兼容版本后运行 bin/agybridge.cjs update。');
 const args=process.argv.slice(2),dedicated=path.join(path.dirname(runtime.entry),args[0]+'-entry.mjs'),entry=['mcp','hook'].includes(args[0])&&fs.existsSync(dedicated)?dedicated:runtime.entry;
+if(process.platform==='win32'&&args.length===3&&args[0]==='mcp'&&args[1]==='--host'&&args[2]==='agy')try{process.chdir(runtime.home);}catch{}
 const compileCache=args[0]==='mcp'?path.join(process.env.AGYBRIDGE_HOME||runtime.home,'run','compile-cache'):undefined;
 if(sameNode){process.env.AGYBRIDGE_HOME=process.env.AGYBRIDGE_HOME||runtime.home;if(compileCache)require('node:module').enableCompileCache(compileCache);import(pathToFileURL(entry).href).catch(error=>{process.stderr.write('agybridge：'+error.message+'\\n');process.exitCode=1;});}
 else{const child=spawn(node,[entry,...args],{stdio:'inherit',windowsHide:true,shell:false,env:{...process.env,AGYBRIDGE_HOME:process.env.AGYBRIDGE_HOME||runtime.home,...(compileCache&&!process.env.NODE_COMPILE_CACHE?{NODE_COMPILE_CACHE:compileCache}:{})}});
@@ -107,6 +109,9 @@ child.on('exit',(code,signal)=>{process.exitCode=code??(signal?1:0);});}
   }
   const shadow=directories.slice(0,directories.findIndex(value=>key(value)===key(directory))).flatMap(value=>names.map(name=>path.join(value,name))).find(filename=>existsSync(filename)&&!ownsFile(filename,home));
   const notice=shadow?`PATH 中较早的 ${shadow} 会遮住本次安装的命令。请调整 PATH 顺序，或用完整命令 ${command} 运行。`:undefined;
+  const toShellPath=(value:string)=>value.replaceAll('\\','/').replace(/^([A-Za-z]):\//,(_,drive:string)=>'/'+drive.toLowerCase()+'/');
+  const discoverShell=Buffer.from(`& ([scriptblock]::Create([IO.File]::ReadAllText(${quotePs(path.join(bin,'node-discovery.ps1'))}))) -ShellPath`,'utf16le').toString('base64');
+  const psShell=toShellPath(windowsPowerShell());
   const content=platform==='win32'?                          embeddedSource("cmd", `@echo off
 :: ${managedMarker(home)}
 setlocal
@@ -125,9 +130,18 @@ node=${quoteSh(node)}
 [ -x "$node" ] || node=node
 exec "$node" ${quoteSh(launcherPath)} "$@"
 `);
-  return{directory,files:[{file:path.join(directory,platform==='win32'?'agybridge.cmd':'agybridge'),content},...(platform==='win32'&&!sameDirectory(path.join(directory,'agybridge.cjs'),launcherPath)?[{file:path.join(directory,'agybridge.cjs'),content:                                 embeddedSource("javascript", `// ${managedMarker(home)}
+  const posixShim=embeddedSource("sh", `#!/bin/sh
+# ${managedMarker(home)}
+node=${quoteSh(toShellPath(node))}
+if [ ! -f "$node" ]; then
+  node=$(${quoteSh(psShell)} -NoLogo -NoProfile -NonInteractive -EncodedCommand ${discoverShell} 2>/dev/null | tr -d '\\r')
+fi
+[ -n "$node" ] || exit 1
+exec "$node" ${quoteSh(launcherPath)} "$@"
+`);
+  return{directory,files:[{file:path.join(directory,platform==='win32'?'agybridge.cmd':'agybridge'),content},...(platform==='win32'?[{file:path.join(directory,'agybridge'),content:posixShim},...(!sameDirectory(path.join(directory,'agybridge.cjs'),launcherPath)?[{file:path.join(directory,'agybridge.cjs'),content:                                 embeddedSource("javascript", `// ${managedMarker(home)}
 require(${JSON.stringify(launcherPath)});
-`)}]:[])],launcher,command:'agybridge',reason,...(notice?{notice}:{})};
+`)}]:[])]:[])],launcher,command:'agybridge',reason,...(notice?{notice}:{})};
 }
 
 export function installShim(plan:ShimPlan):ManagedFile[]{

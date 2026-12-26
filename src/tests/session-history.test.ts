@@ -2,6 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { Store } from '../storage/store.js';
 import { recordSessionHistory, sessionHistoryKey, sessionHistoryPath, sessionHistoryState, sessionHistoryNeedsVerification, verifySessionHistory } from '../broker/recovery/session-history.js';
 import type { Endpoint, Host } from '../types.js';
@@ -333,4 +334,34 @@ test('同一 home 的不同成员并发核验互不取消，端点变化也不�
   const first=f.state(),second=verifySessionHistory(f.store,peer,endpoint,{fresh:true}),changed=verifySessionHistory(f.store,f.peer,{...f.endpoint,epoch:f.endpoint.epoch+'-new'},{fresh:true});
   const calls=list.mock.callCount();release();assert.equal(calls,3);
   assert.deepEqual(await Promise.all([first,second,changed]),['missing','missing','missing']);
+});
+
+test('缺失历史退避（30s 初次、10min 重复，fresh 与文件恢复可绕过）与 .jsonl.zst 头部核验',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:1_000_000});
+  const f=fixture(t);f.record();fs.unlinkSync(f.file);
+  const zst=path.join(f.home,'sessions','other.jsonl.zst');
+  fs.writeFileSync(zst,zstdCompressSync(Buffer.from(body('codex','another-session'),'utf8')));
+  const list=t.mock.method(fs.promises,'readdir');
+  // First non-fresh missing check records missingChecks=1 and 30s backoff
+  const first=await verifySessionHistory(f.store,f.peer,f.endpoint);
+  assert.equal(first,'missing');
+  const proof1=f.store.setting<any>(sessionHistoryKey(f.peer.id));
+  assert.equal(proof1.missingChecks,1);
+  assert.equal(proof1.missingRetryAt,1_000_000+30_000);
+  const calls1=list.mock.callCount();
+  assert.ok(calls1>0);
+  // Within 30s backoff, non-fresh check skips scanning
+  t.mock.timers.tick(10_000);
+  assert.equal(await verifySessionHistory(f.store,f.peer,f.endpoint),'unknown');
+  assert.equal(list.mock.callCount(),calls1);
+  // After 30s, second check advances to 10min backoff and reports missing
+  t.mock.timers.tick(20_001);
+  assert.equal(await verifySessionHistory(f.store,f.peer,f.endpoint),'missing');
+  const proof2=f.store.setting<any>(sessionHistoryKey(f.peer.id));
+  assert.equal(proof2.missingChecks,2);
+  assert.equal(proof2.missingRetryAt,1_030_001+600_000);
+  // Matching .jsonl.zst header is detected as present on fresh check and clears backoff
+  fs.writeFileSync(zst,zstdCompressSync(Buffer.from(body('codex',f.peer.sessionId!),'utf8')));
+  assert.equal(await verifySessionHistory(f.store,f.peer,f.endpoint,{fresh:true}),'present');
+  assert.equal(f.store.setting<any>(sessionHistoryKey(f.peer.id)).missingChecks,undefined);
 });

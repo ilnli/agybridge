@@ -17,7 +17,7 @@ const recommendations:Record<Host,ModelProfile>={
   agy:{model:'gemini-4-neon',effort:'high'},
 };
 const codexRoleRecommendations:Record<PartnerRole,ModelProfile>={
-  plan:{model:'gpt-6.2-astra',effort:'xhigh',serviceTier:'standard'},
+  plan:{model:'gpt-6.3-astra',effort:'xhigh',serviceTier:'standard'},
   execute:{model:'gpt-6.2-sol',effort:'xhigh',serviceTier:'standard'},
 };
 const fieldsFor=(host:Host)=>host==='codex'?profileFields:profileFields.slice(0,2);

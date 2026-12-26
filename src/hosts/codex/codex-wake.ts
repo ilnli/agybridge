@@ -4,8 +4,9 @@ import {describeError} from '../../shared/errors.js';
 import {redactDiagnosticText} from '../../shared/diagnostic-redaction.js';
 
 export const CODEX_WAKE_RETRY_MS=30000,CODEX_WAKE_MAX_ATTEMPTS=3;
-interface WakeReservation {scope:string;anchor:string;attempts:number;at:number;error?:string;exhausted?:boolean;turnId?:string;completed?:true}
-interface WakeSubmission {scope:string;completed:Set<string>}
+export interface WakeBudget {scope:string;anchor:string;attempts:number;at:number;exhausted?:boolean;notSubmitted?:boolean}
+export interface WakeReservation extends WakeBudget {error?:string;turnId?:string;completed?:true;children?:string|true}
+interface WakeSubmission {scope:string;completed:Set<string>;displaced?:WakeReservation}
 
 /** Computes the wake reservation isolation scope for a Codex peer endpoint. */
 export function codexWakeScope(peer:Peer,endpoint:Endpoint,pair:Pick<{id:string},'id'>):string{
@@ -43,9 +44,11 @@ export class CodexWakeSignals {
     if(this.now()-previous.at<CODEX_WAKE_RETRY_MS)return'waiting';
     return previous.attempts>=CODEX_WAKE_MAX_ATTEMPTS?'exhaust':'retry';
   }
-  ready(peerId:string,scope:string,anchor:string):boolean{
+  ready(peerId:string,scope:string,target:string|WakeBudget):boolean{
     if(this.active.has(peerId))return false;
-    const state=this.disposition(this.status(peerId),scope,anchor);
+    const saved=this.status(peerId),anchor=typeof target==='string'?target:target.anchor;
+    const previous=typeof target==='string'||saved?.scope===scope&&saved.anchor===anchor&&(saved.exhausted||saved.attempts>target.attempts)?saved:target;
+    const state=this.disposition(previous,scope,anchor);
     return state!=='waiting'&&state!=='exhausted';
   }
   clear(peerId:string):void{if(this.status(peerId))this.store.setSetting('codexWake:'+peerId,null);}
@@ -58,19 +61,28 @@ export class CodexWakeSignals {
     if(!current||current.anchor!==expected.anchor||current.at!==expected.at||current.turnId!==expected.turnId)return false;
     this.clear(peerId);this.store.event('wake.quiesced',{peerId,attempts:current.attempts,turnId:current.turnId});return true;
   }
-  async signal(peerId:string,scope:string,anchor:string,submit:(accepted:(turnId:string)=>void)=>Promise<void|false>):Promise<void>{
+  async signal(peerId:string,scope:string,target:string|WakeBudget,submit:(accepted:(turnId:string)=>void)=>Promise<void|false>,children?:string):Promise<void>{
     if(this.active.has(peerId))return;
     const work:WakeSubmission={scope,completed:new Set()};
     this.active.set(peerId,work);
     try{
-      const previous=this.status(peerId),state=this.disposition(previous,scope,anchor);
+      const saved=this.status(peerId),anchor=typeof target==='string'?target:target.anchor;
+      const previous=typeof target==='string'||saved?.scope===scope&&saved.anchor===anchor&&(saved.exhausted||saved.attempts>target.attempts)?saved:target;
+      const state=this.disposition(previous,scope,anchor);
       if(state==='waiting'||state==='exhausted')return;
       if(state==='exhaust'){
-        this.store.setSetting('codexWake:'+peerId,{...previous!,exhausted:true});this.store.event('wake.exhausted',{peerId,anchor,attempts:previous!.attempts});
+        const receipt:WakeReservation=saved?.scope===scope&&saved.anchor===anchor&&saved.attempts===previous!.attempts?saved:previous!;
+        this.store.setSetting('codexWake:'+peerId,{...receipt,...(children&&!receipt.children?{children}:{}),exhausted:true});
+        this.store.event('wake.exhausted',{peerId,anchor,attempts:receipt.attempts});
         return;
       }
-      const reservation:WakeReservation={scope,anchor,attempts:state==='retry'?previous!.attempts+1:1,at:this.now()};
+      const reservation:WakeReservation={scope,anchor,attempts:state==='retry'?previous!.attempts+1:1,at:this.now(),...(children?{children}:{})};
+      work.displaced=saved;
       this.store.setSetting('codexWake:'+peerId,reservation);
+      const restore=()=>{
+        const old=work.displaced;
+        this.store.setSetting('codexWake:'+peerId,old?.scope===scope&&old.turnId&&work.completed.has(old.turnId)?{...old,completed:true}:old??null);
+      };
       const isPending=()=>{
         const value=this.status(peerId);
         return value?.scope===scope&&value.anchor===anchor&&value.at===reservation.at&&!value.completed?value:undefined;
@@ -81,7 +93,7 @@ export class CodexWakeSignals {
           this.store.setSetting('codexWake:'+peerId,{...value,turnId});
           if(work.completed.has(turnId))this.complete(peerId,scope,turnId);
         };
-        if(await submit(accepted)===false&&isPending())this.store.setSetting('codexWake:'+peerId,previous??null);
+        if(await submit(accepted)===false&&isPending())restore();
       }
       catch(error){
         const value=isPending();if(!value)return;

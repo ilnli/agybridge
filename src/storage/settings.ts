@@ -17,12 +17,12 @@ const peerFamilies=[
   'codexWake','communicationTips','communicationTurn','completionWakeBudget','cooperation','cooperationUnpaired',
   'daemonContinuity','embeddedWake','functionalDelivery','healthNoticeAdmission','hookCallFailure','idleNotice',
   'integration','legacyTakeoverReturned','managedLaunchSourceReported','memberRuleDelivery','memberRulesAdoption','pairChange','pairIssues',
-  'partnerProfile','pendingHintTurn','providerRecovery','questionHumanTurn','recoveryRevision','runtimeIncident',
+  'partnerProfile','pendingHintTurn','providerRecovery','questionHumanTurn','recoveryRevision','routingDelivered','routingProfilePeer','runtimeIncident',
   'subagentCompletions','transportMigration','turnEndFact','turnEndForeground','turnEndIntervention',
   'turnEndOrigins','turnEndStop',
 ] as const;
 const cachedPeerFamilies=['receive','ref:agent','subagentCompletionSeen'] as const;
-const pairFamilies=['brokerDegraded','daemonWakeConsent','turnHealthIncident'] as const;
+const pairFamilies=['brokerDegraded','daemonWakeConsent','routingProfile','turnHealthIncident'] as const;
 const pairMemberFamilies=['turnHealthDelivery'] as const;
 const messageFamilies=['agyOrigin','communicationTip:message','syncTip:message','ref:message'] as const;
 const legacyMessageAliases=['communicationTip:message','syncTip:message'] as const;

@@ -1,11 +1,15 @@
 import {isUtf8} from 'node:buffer';
 import {createHash} from 'node:crypto';
-import {closeSync,fstatSync,openSync,read as readAt,readSync,statSync,type BigIntStats} from 'node:fs';
+import {closeSync,fstatSync,lstatSync,openSync,read as readAt,readSync,statSync,type BigIntStats} from 'node:fs';
 import {open,type FileHandle} from 'node:fs/promises';
 import {setImmediate as yieldToIo} from 'node:timers/promises';
 import {BridgeError} from '../../shared/errors.js';
 import {settleFileRead} from '../../shared/file-observation.js';
 import {RolloutProjectionReader,type RolloutProjection} from './codex-rollout-projection.js';
+import {decodeZstdRollout} from './codex-rollout-zstd.js';
+import {codexRolloutPath,zstdRolloutPath} from '../history-layout.js';
+
+export {zstdRolloutPath as isZstdRolloutPath,codexRolloutPath} from '../history-layout.js';
 
 const CHUNK=64*1024,SEAM_BYTES=128;
 export const ROLLOUT_HEADER_BYTES=2*1024*1024,ROLLOUT_LINE_BYTES=4*1024*1024;
@@ -13,6 +17,32 @@ export const sameRollout=(a:BigIntStats,b:BigIntStats)=>a.dev===b.dev&&a.ino===b
 export const sameRolloutVersion=(a:BigIntStats,b:BigIntStats)=>sameRollout(a,b)&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
 export const rolloutChanged=()=>new BridgeError('history_changed','原生会话记录已轮换、截断或改写。');
 const invalidUtf8=()=>new BridgeError('history_invalid_utf8','原生会话记录包含无法读取的 UTF-8。');
+
+export function openRolloutSync(file:string,allowCompressed=zstdRolloutPath(file)):{file:string;fd:number}{
+  const plain=codexRolloutPath(file);
+  try{return{file:plain,fd:openSync(plain,'r')};}
+  catch(error){
+    if(!allowCompressed||!plain.endsWith('.jsonl')||(error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+    const archive=plain+'.zst';
+    return{file:archive,fd:openSync(archive,'r')};
+  }
+}
+
+export function currentZstdRollout(file:string,snapshot:BigIntStats):void{
+  const current=lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  if(!current?.isFile()||!sameRolloutVersion(snapshot,current)||lstatSync(codexRolloutPath(file),{throwIfNoEntry:false}))throw rolloutChanged();
+}
+
+export async function scanZstdRollout(file:string,stat:BigIntStats,read:RolloutRead,frames:RolloutFrames,accept:AcceptFrame,check?:()=>void):Promise<void>{
+  currentZstdRollout(file,stat);
+  let stopped=false;
+  await decodeZstdRollout(read,Number(stat.size),bytes=>{
+    if(!stopped)frames.push(bytes,frame=>{
+      if(accept(frame)===false){stopped=true;return false;}
+    });
+  },check);
+  currentZstdRollout(file,stat);
+}
 
 export type RolloutRead=(start:number,length:number)=>Promise<Buffer>;
 export function rolloutReads(fd:number|FileHandle):RolloutRead{
@@ -237,6 +267,18 @@ export function withRolloutSync<T>(file:unknown,sessionId:string,work:(fd:number
 }
 
 export async function readCodexRolloutHeader(file:string,sessionId?:string,deadline=Infinity):Promise<RolloutHeader|undefined>{
+  if(zstdRolloutPath(file)){
+    const fd=await open(file,'r').catch(()=>undefined);if(!fd)return;
+    try{
+      const stat=await fd.stat({bigint:true});if(!stat.isFile()||!Number.isSafeInteger(Number(stat.size)))return;
+      let header:RolloutHeader|undefined;
+      const frames=new RolloutFrames(0,ROLLOUT_HEADER_BYTES);
+      await scanZstdRollout(file,stat,rolloutReads(fd),frames,headerAcceptor(sessionId,value=>{header=value;}),()=>{
+        if(performance.now()>=deadline)throw new BridgeError('history_read_timeout','读取压缩历史头超时。');
+      });
+      return header;
+    }catch{return;}finally{await fd.close();}
+  }
   const first=await readRolloutHeader(file,sessionId,deadline);if(!first.pending)return first.header;
   const until=Math.min(deadline,performance.now()+250);if(performance.now()>=until)return;
   return(await settleFileRead(()=>readRolloutHeader(file,sessionId,until),value=>value.pending,until)).header;

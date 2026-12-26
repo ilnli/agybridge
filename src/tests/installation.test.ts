@@ -133,3 +133,17 @@ test('通用目录、npm 前缀和 Homebrew 的优先次序独立于 PATH 次序
   assert.equal(preferredBinDirectories("C:\\Users\\example1",{npm_config_prefix:'C:\\Program Files\\nodejs'},'win32').some(value=>value.directory==='C:\\Program Files\\nodejs'),false);
   for(const value of ['/Users/u/.cargo/bin','/Users/u/.rustup/toolchains/x/bin','/Users/u/.pyenv/shims','/Users/u/.rbenv/shims','/Users/u/.asdf/shims','/Users/u/.nvm/versions/node/v24/bin','/Users/u/go/bin'])assert.equal(toolSpecificBin(value),true);
 });
+
+test('Windows planShim 同时生成 cmd、Git Bash POSIX shim 和包装脚本，启动器释放 AGY 插件目录锁并支持 Node>=24',t=>{
+  const root=temporary(t),home='C:\\Users\\u\\.agybridge',bin=path.join(root,'win-bin');mkdirSync(bin);
+  const plan=planShim(home,{platform:'win32',directories:[bin],pathValue:bin,node:'C:\\Program Files\\nodejs\\node.exe',entry:'C:\\Users\\u\\.agybridge\\runtime\\agybridge.mjs'});
+  assert.deepEqual(plan.files.map(file=>path.basename(file.file)),['agybridge.cmd','agybridge','agybridge.cjs']);
+  const posix=plan.files.find(file=>path.basename(file.file)==='agybridge')!.content;
+  const encoded=/-EncodedCommand\s+([A-Za-z0-9+/=]+)/.exec(posix)?.[1];
+  assert.ok(encoded);
+  assert.match(Buffer.from(encoded,'base64').toString('utf16le'),/-ShellPath/);
+  assert.match(posix,/\/c\/Program Files\/nodejs\/node\.exe/);
+  const launcher=plan.launcher.find(file=>path.basename(file.file)==='agybridge.cjs')!.content;
+  assert.match(launcher,/process\.chdir\(runtime\.home\)/);
+  assert.match(launcher,/Number\(process\.versions\.node\.split\('\.'\)\[0\]\)<24/);
+});

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { CodexModelRequests, modelRequestLog, providerBlocked, withModelRequest } from '../hosts/codex/codex-model-request.js';
 import { temporary } from './support/temporary.js';
 import { fixture } from './support/broker-fixture.js';
+import { DeliveryHealth } from '../broker/health/delivery.js';
 import { pairIssues } from '../broker/pairing/pair-anomalies.js';
 import { VERSION } from '../version.js';
 
@@ -80,4 +81,35 @@ test('供应商故障聚合派生告警，只保留具体原因且不唤醒或�
   const {store,c,x}=fixture(t),pair=store.pair(c.id,x.id),health=withModelRequest({turnId:'turn',state:'silent',lastProgressAt:1,lastEventAt:1000125,tools:[]},modelRequestLog(row(),'turn',42));
   const issues=pairIssues({pair,peer:{...x,state:'busy'},endpoint:store.endpoint(x.id),now:2000000,health,version:VERSION,integration:{scope:'scope',since:1,turnsWithoutHook:3,lastTurnAt:1},messages:[{...store.accept(pair,c,'任务','call'),updatedAt:1}],replyContractActive:false,transitioning:false,questionPending:false});
   assert.deepEqual(issues.map(issue=>issue.kind),['provider_retry']);assert.match(issues[0]!.message,/503/);assert.doesNotMatch(issues[0]!.message,/recover|resume|hook|doctor|status|继续指令/);
+});
+
+test('CodexModelRequests 支持 batch 复用连接与已结束轮次缓存',t=>{
+  const home=temporary(t),db=new DatabaseSync(path.join(home,'logs_2.sqlite'));
+  try{
+    db.exec('CREATE TABLE logs(id INTEGER PRIMARY KEY,thread_id TEXT,target TEXT,ts INTEGER,ts_nanos INTEGER,process_uuid TEXT,feedback_log_body TEXT)');
+    const insert=db.prepare('INSERT INTO logs(thread_id,target,ts,ts_nanos,process_uuid,feedback_log_body) VALUES(?,?,?,?,?,?)');
+    const r1=row(200,'t1');insert.run('s1',r1.target,r1.ts,r1.ts_nanos,r1.process_uuid,r1.feedback_log_body);
+    const reader=new CodexModelRequests(),now=1_000_000;
+    t.mock.method(Date,'now',()=>now);
+    const res=reader.batch(()=>[reader.read(home,'s1','t1',42),reader.read(home,'s1','t2',42)]);
+    assert.equal(res[0]?.statusCode,200);assert.equal(res[1],undefined);
+    const r2=row(503,'t1');insert.run('s1',r2.target,r2.ts+10,0,r2.process_uuid,r2.feedback_log_body);
+    // Settled turn (>5s after completedAt) returns cached value without reopening logs_2.sqlite
+    t.mock.method(Date,'now',()=>now+60_000);
+    assert.equal(reader.read(home,'s1','t1',42,now-10_000)?.statusCode,200);
+  }finally{db.close();}
+});
+
+test('activeEndpoints 只返回活跃端点且 DeliveryHealth.updatePending 跳过无变化写入',t=>{
+  const f=fixture(t),pair=f.store.pair(f.c.id,f.x.id),ep=f.store.endpoint(f.x.id)!;
+  f.store.saveEndpoint({...ep,epoch:'inactive-old',active:false});
+  assert.deepEqual(f.store.activeEndpoints(f.x.id).map(e=>e.epoch),[ep.epoch]);
+  const health=new DeliveryHealth(f.store);
+  health.enqueue(pair.id,f.c.id,{id:'n1',state:'pending',message:'same',scope:'s1',factKey:'f1'});
+  let writes=0;const orig=f.store.setSetting.bind(f.store);
+  f.store.setSetting=(k,v)=>{writes++;return orig(k,v);};
+  health.updatePending(pair.id,f.c.id,'n1','same','s1','f1');
+  assert.equal(writes,0);
+  health.updatePending(pair.id,f.c.id,'n1','changed','s1','f1');
+  assert.equal(writes,1);
 });

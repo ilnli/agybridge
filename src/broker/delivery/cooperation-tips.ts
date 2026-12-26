@@ -1,6 +1,6 @@
 import type { Store } from '../../storage/store.js';
 import {DEFAULT_CONFIG} from '../../config/defaults.js';
-import {type BridgeConfig,type Message,type Peer} from '../../types.js';
+import {type BridgeConfig,type Message,type Peer,type RoutingProfileMode} from '../../types.js';
 import { cooperationTipText } from './cooperation-tip-text.js';
 
 export interface SyncReminder {firedAt:number;dueAt:number}
@@ -15,6 +15,7 @@ interface Options {
   config?:()=>BridgeConfig;blocked?:(peer:Peer)=>boolean;
   idle?:(peer:Peer)=>{id:string;messageIds:string[]}|undefined;
   consumeIdle?:(peer:Peer,id:string)=>void;
+  routingMode?:(peer:Peer)=>RoutingProfileMode|undefined;
 }
 const key=(peer:Peer)=>'cooperation:'+peer.id;
 const root=(peer:Peer)=>!!peer.sessionId&&['root','fork'].includes(peer.kind)&&peer.enabled!==false;
@@ -126,9 +127,10 @@ export class CooperationTips {
       state.tip=state.work;if(context)delete state.pendingBand;save();
       if(idle)this.options.consumeIdle?.(current,idle.id);
       this.store.event('communication.syncTip',{peerId:peer.id,minutes:interval/60000,effort:current.effort??'unknown',ordinal:silence?state.count:undefined,contextBand:context?.threshold,unpaired:!pair,coalescedIdle:idle?.id});
+      const routingMode=this.options.routingMode?.(current);
       return cooperationTipText({unpaired:!pair,elapsedMinutes:Math.floor(elapsed/60000),intervalMinutes:interval/60000,effort:current.effort,
         ...(other?{partnerIdleMinutes:Math.floor((Date.now()-(other.stateSince??Date.now()))/60000)}:{}),
-        ...(silence?{silence:{ordinal:state.count as 1|2|3}}:{}),...(context?{context}:{}),...(owed.length?{owedMessageIds:owed}:{}),...(idle?{idleMessageIds:idle.messageIds}:{})});
+        ...(silence?{silence:{ordinal:state.count as 1|2|3}}:{}),...(context?{context}:{}),...(owed.length?{owedMessageIds:owed}:{}),...(idle?{idleMessageIds:idle.messageIds}:{}),...(routingMode?{routingMode}:{})});
     });
   }
   reminder(peer:Peer,minutes:number):SyncReminder|undefined{

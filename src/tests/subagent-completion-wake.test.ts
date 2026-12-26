@@ -422,7 +422,9 @@ test('主通道和队列提交结果不明都不重放，明确写入前失败�
   (f.codex as any).wakeSubagents=async()=>{throw new DeliveryError('-32601','不支持');};
   (f.codex as any).queueWake=async(_p:any,_e:any,authorize:()=>Promise<void>)=>{attempts++;await authorize();throw new BridgeError('queue_route_unverified','写入前路由失效');};
   for(let i=0;i<6;i++){await f.signal();t.mock.timers.tick(30000);}
-  assert.equal(attempts,3);assert.equal(f.ledger.pending(f.peer()),true);assert.equal(f.ledger.blocked(f.peer()),false);
+  assert.equal(attempts,3);assert.equal(f.ledger.pending(f.peer()),false);assert.equal(f.ledger.available(f.peer()),true);assert.equal(f.ledger.blocked(f.peer()),false);
+  await f.child('later-child','later-run');
+  assert.equal(f.ledger.pending(f.peer()),true,'预算耗尽后的新完成项应滚动到新批次');
 });
 
 test('未知完成唤醒超过合并期限后，新搭档消息仍能续跑且不重放完成提醒',async t=>{
@@ -556,4 +558,29 @@ test('端点或配对改变后旧结果不再成为新会话的行动',async t=>
   await f.signal();assert.equal(f.ledger.pending(f.peer()),false);assert.equal(f.counts().native,0);
   await f.child('new-child','run-2');const other=f.store.register(registration('agy','other'));f.store.pair(other.id,f.x.id,true);
   await f.signal();assert.equal(f.ledger.pending(f.peer()),false);assert.equal(f.counts().native,0);
+});
+
+test('subagent wake lease 期间不阻塞普通搭档消息投递，recoverBatches 跨重启恢复待唤醒批次',async t=>{
+  const f=setup(t);
+  await f.child('child-a','run-a');
+  const firstBatch=f.ledger.batch(f.peer());
+  assert.ok(firstBatch);
+  await f.signal();
+  assert.equal(f.ledger.blocked(f.peer()),true);
+  assert.equal(f.ledger.blocked(f.peer(),'delivery'),false);
+
+  const partnerMsg=f.store.accept(f.pair,f.c,'常规搭档消息不应被子代理租约拦住','partner-while-subagent');
+  assert.ok(f.broker.deliveryTarget(f.x.id,partnerMsg.id));
+
+  // Simulate legacy ledger missing batchId across broker restart
+  const raw=f.store.setting<any>('subagentCompletions:'+f.x.id);
+  delete raw.batchId;
+  for(const item of raw.pending)delete item.batch;
+  raw.pending.push({key:'["child-b","run-b"]',agentId:'child-b',childTurnId:'run-b'});
+  f.store.setSetting('subagentCompletions:'+f.x.id,raw);
+  const reloaded=new SubagentCompletions(f.store);
+  reloaded.recoverBatches();
+  const recovered=f.store.setting<any>('subagentCompletions:'+f.x.id);
+  assert.ok(recovered.batchId||recovered.batches?.length);
+  assert.equal(reloaded.pending(f.peer()),true);
 });

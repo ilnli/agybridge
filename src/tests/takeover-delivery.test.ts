@@ -265,11 +265,15 @@ test('会话暂停与配对暂停分别说明，原生冲突展示不被暂停�
   assert.equal(f.hosting().delivery_hold.code,'pair_paused');assert.equal(f.hosting().phase,'blocked');assert.equal(f.hosting().reason,'session_conflict');
 });
 
-test('接手期间等待生效的模型设置说明窗口关闭条件，仍不把消息交给旧配置',async t=>{
+test('接手期间等待生效的模型设置不再阻塞消息投递，仍保留待核验状态',async t=>{
   const f=await setup(t),lease=f.lease();f.broker.profiles.set(f.peer(),{model:'requested-model'});
   const message=f.store.accept(f.pair,f.c,'等设置生效再处理','takeover-profile');await f.wake();
-  assert.equal(f.hosting().delivery_hold.code,'profile_pending_takeover');assert.equal(f.store.message(message.id).state,'accepted');assert.equal(f.codex.woken.length,0);
-  assert.equal(await f.takeovers.returned(f.x.id,lease.id,'ended'),true);assert.equal(f.hosting().delivery_hold.code,'profile_unverified');
+  assert.equal(f.broker.profiles.blocks(f.peer()),false);
+  assert.equal(f.broker.profiles.verificationPending(f.peer()),true);
+  assert.equal(f.hosting().delivery_hold,undefined);
+  assert.equal(await f.takeovers.returned(f.x.id,lease.id,'ended'),true);
+  assert.equal(f.hosting().delivery_hold,undefined);
+  assert.equal(f.store.message(message.id).state,'contextObserved');
 });
 
 for(const state of ['window_closed','awaiting_window','blocked','transition'] as const)test('托管等待原因保留实际下一步：'+state,async t=>{

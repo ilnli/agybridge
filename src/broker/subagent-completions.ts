@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { Store } from '../storage/store.js';
 import type { Peer } from '../types.js';
 import { captureCodexSubagentReadFloor, readCodexSubagentContinuation, readCodexSubagentCompletions, type CodexSubagentReadFloor } from '../hosts/codex/codex-subagent-read.js';
-import { CODEX_WAKE_RETRY_MS, codexWakeScope } from '../hosts/codex/codex-wake.js';
+import { CODEX_WAKE_RETRY_MS, CodexWakeSignals, codexWakeScope, type WakeBudget, type WakeReservation } from '../hosts/codex/codex-wake.js';
 import { HEALTH_UNVERIFIED_MS } from './health/notice-policy.js';
+import { due, freezeBatch, pruneBatches, rememberBudget, restoreBatches, selectBatch, type BatchItem, type ChildBatches } from './subagent-batches.js';
 
-interface Completion {key:string;agentId:string;childTurnId:string;agentPath?:string;floor?:CodexSubagentReadFloor;notified?:boolean;offered?:boolean}
+interface Completion extends BatchItem {key:string;agentId:string;childTurnId:string;agentPath?:string;floor?:CodexSubagentReadFloor}
 interface Wake {id:string;channel:string;state:'submitting'|'submitted'|'queued'|'unknown';at:number;own:boolean;keys:string[];batchId?:string;turnId?:string}
-interface Ledger {scope:string;seen:string[];pending:Completion[];batchId?:string;wake?:Wake}
+interface Ledger extends ChildBatches {seen:string[];pending:Completion[];wake?:Wake}
 const key=(peerId:string)=>'subagentCompletions:'+peerId;
 export const SUBAGENT_PROGRESS_STALE_MS=15*60_000;
 export type SubagentObservationState='running'|'checking'|'stale'|'ended'|'unknown';
@@ -19,7 +20,40 @@ export class SubagentCompletions {
   private wakeHooks=new Map<string,{deadline:number}>();
   private observations=new Map<string,Observation>();
   private startedAt=Date.now();
-  constructor(private store:Store){}
+  constructor(private store:Store,private signals=new CodexWakeSignals(store)){}
+
+  private save(peer:Peer,value:Ledger):void{
+    pruneBatches(value,value.wake?.state==='submitting'?value.wake.batchId:undefined);
+    this.store.setSetting(key(peer.id),value);
+  }
+
+  private recoverReceipt(peerId:string,value:Ledger):boolean{
+    const retry:WakeReservation|undefined=this.signals.status(peerId);
+    if(retry?.scope!==value.scope)return false;
+    if(value.batchId===retry.anchor)freezeBatch(value,retry.anchor,value.pending.filter(due));
+    const bound=value.wake&&value.wake.batchId===retry.anchor&&value.wake.id===retry.children;
+    const partial=bound&&value.wake!.state==='submitting'&&value.wake!.keys.length>0;
+    let changed=rememberBudget(value,retry,partial);
+    if(bound&&retry.turnId&&!this.inFlight.has(value.wake!.id)){
+      if(retry.completed)delete value.wake;
+      else if(partial){value.wake!.turnId=retry.turnId;value.wake!.state='submitted';}
+      else return changed;
+      changed=true;
+    }
+    if(changed)pruneBatches(value);
+    return changed;
+  }
+
+  recoverBatches():void{
+    for(const name of this.store.settingKeys('subagentCompletions')){
+      const saved=this.store.setting<Ledger>(name);
+      if(!saved?.pending.length&&!saved?.wake?.own)continue;
+      const missing=!saved.batchId&&saved.pending.some(item=>due(item)&&!item.batch);
+      if(missing)saved.batchId=(saved.wake?.keys.length?saved.wake.batchId:undefined)??randomUUID();
+      const value=restoreBatches(saved);
+      if(this.recoverReceipt(name.slice('subagentCompletions:'.length),value)||missing)this.store.setSetting(name,value);
+    }
+  }
 
   prune(peers:ReadonlyMap<string,unknown>):void{
     for(const id of this.observations.keys())if(!peers.has(id))this.observations.delete(id);
@@ -44,14 +78,15 @@ export class SubagentCompletions {
     return !!hold&&performance.now()<hold.deadline;
   }
   private recent(at:number|undefined):boolean{const now=Date.now();return at!==undefined&&at<=now&&now-at<SUBAGENT_PROGRESS_STALE_MS;}
-  private wakeCandidates(peer:Peer,value:Ledger):Completion[]{
+  private wakeCandidates(peer:Peer,value:Ledger,includeExhausted=false):Completion[]{
     const observation=this.observations.get(peer.id),continued=observation?.scope===value.scope&&observation.openTurnId&&this.recent(observation.lastProgressAt)?observation.continued:undefined;
-    return value.pending.filter(completion=>!completion.notified&&!continued?.has(completion.key));
+    return value.pending.filter(completion=>(includeExhausted?!completion.notified:due(completion))&&!continued?.has(completion.key));
   }
   private get(peer:Peer,scope=this.scope(peer)):Ledger|undefined{
     const value=this.store.setting<Ledger>(key(peer.id));if(!value)return;
     if(value.scope!==scope){this.store.setSetting(key(peer.id),null);return;}
-    return value;
+    const restored=restoreBatches(value);
+    return restored;
   }
   record(peer:Peer,agentId:string,childTurnId:unknown,agentPath:unknown,file:unknown):void{
     const scope=this.scope(peer);if(!scope||typeof childTurnId!=='string'||!childTurnId)return;
@@ -59,7 +94,8 @@ export class SubagentCompletions {
     if(value.seen.includes(identity))return;
     const floor=captureCodexSubagentReadFloor(file,peer.sessionId!);
     value.seen.push(identity);value.pending.push({key:identity,agentId,childTurnId,...(typeof agentPath==='string'?{agentPath}:{}),...(floor?{floor}:{})});
-    value.batchId??=randomUUID();if(value.wake){value.wake.own=true;value.wake.batchId??=value.batchId;}this.store.setSetting(key(peer.id),value);
+    pruneBatches(value,value.wake?.state==='submitting'?value.wake.batchId:undefined);
+    if(value.wake){value.wake.own=true;value.wake.batchId??=value.batchId;}this.save(peer,value);
     this.store.event('subagent.completed',{peerId:peer.id,agentId,childTurnId,batchId:value.batchId});
   }
   settle(peer:Peer,file:unknown,parentTurnId:unknown):void{
@@ -67,9 +103,8 @@ export class SubagentCompletions {
     const candidates=value.pending.flatMap(completion=>completion.floor?[{...completion,floor:completion.floor}]:[]);
     const read=readCodexSubagentCompletions(file,peer.sessionId,parentTurnId,candidates);
     value.pending=value.pending.filter(completion=>!read.has(completion.key));
-    if(!value.pending.some(completion=>!completion.notified))delete value.batchId;
     if(value.wake?.turnId===parentTurnId)delete value.wake;
-    this.store.setSetting(key(peer.id),value);if(read.size)this.store.event('subagent.results_read',{peerId:peer.id,count:read.size});
+    this.save(peer,value);if(read.size)this.store.event('subagent.results_read',{peerId:peer.id,count:read.size});
   }
 
   async observe(peer:Peer,file:unknown):Promise<void>{
@@ -90,9 +125,8 @@ export class SubagentCompletions {
     const settledWake=!!proof.openTurnId&&this.recent(proof.lastProgressAt)&&value.wake?.turnId===proof.openTurnId;
     if(!readCount&&!settledWake)return;
 
-    if(!value.pending.some(completion=>!completion.notified))delete value.batchId;
     if(settledWake)delete value.wake;
-    this.store.setSetting(key(peer.id),value);
+    this.save(peer,value);
     if(readCount)this.store.event('subagent.results_read',{peerId:peer.id,count:readCount});
   }
   wakeTurn(peer:Peer,scope:string):string|undefined{return this.get(peer)?.scope===scope?this.get(peer)?.wake?.turnId:undefined;}
@@ -117,37 +151,66 @@ export class SubagentCompletions {
 
     return{pending:value?this.wakeCandidates(peer,value).map(completion=>completion.childTurnId):[],known:value?.seen.map(identity=>JSON.parse(identity)[1] as string)??[],wakePending:this.holdsWakeLease(value?.wake)};
   }
-  batch(peer:Peer):string|undefined{const value=this.get(peer);return value&&this.wakeCandidates(peer,value).length?value.batchId:undefined;}
-  blocked(peer:Peer):boolean{
+  pairBatch(peer:Peer):string|WakeBudget|undefined{
+    const value=this.get(peer);if(!value)return;
+    const batch=selectBatch(value,this.wakeCandidates(peer,value));
+    return batch?.retry??batch?.id;
+  }
+  prepareBatch(peer:Peer,anchor:string):boolean{
+    const value=this.get(peer);if(!value)return false;
+    const candidates=this.wakeCandidates(peer,value);
+    if(selectBatch(value,candidates)?.id!==anchor)return false;
+    if(value.batchId===anchor){
+      freezeBatch(value,anchor,candidates);
+      this.save(peer,value);
+    }
+    return true;
+  }
+  recordBudget(peer:Peer,retry:WakeBudget|undefined):void{
+    if(!retry)return;
+    const value=this.get(peer,retry.scope);
+    if(value&&rememberBudget(value,retry))this.save(peer,value);
+  }
+  batch(peer:Peer):string|undefined{
+    const batch=this.pairBatch(peer);
+    return typeof batch==='string'?batch:batch?.anchor;
+  }
+  blocked(peer:Peer,purpose:'subagent'|'delivery'='subagent'):boolean{
     const scope=this.scope(peer);
-    return !!scope&&(this.wakeHookPending(peer,scope)||this.holdsWakeLease(this.get(peer,scope)?.wake));
+    if(!scope)return false;
+    if(this.wakeHookPending(peer,scope))return true;
+    return purpose==='subagent'&&this.holdsWakeLease(this.get(peer,scope)?.wake);
   }
   status(peer:Peer):{unconfirmed:number;needsWake:number;awaitingContext:number;batchId?:string;wake?:{channel:string;state:Wake['state'];at:number}}|undefined{
     const value=this.get(peer);if(!value?.pending.length)return;
+    const activeBatch=this.batch(peer);
     return{unconfirmed:value.pending.length,needsWake:this.wakeCandidates(peer,value).length,awaitingContext:value.pending.filter(completion=>!completion.offered).length,
-      batchId:value.batchId??value.wake?.batchId,...(value.wake?.own?{wake:{channel:value.wake.channel,state:value.wake.state,at:value.wake.at}}:{})};
+      batchId:activeBatch??value.batchId??value.wake?.batchId,...(value.wake?.own?{wake:{channel:value.wake.channel,state:value.wake.state,at:value.wake.at}}:{})};
   }
 
-  reserve(peer:Peer,channel:string):string|undefined{
+  reserve(peer:Peer,channel:string,batchId?:string):string|undefined{
     const scope=this.scope(peer);if(!scope||this.wakeHookPending(peer,scope))return;
     const value=this.get(peer)??{scope,seen:[],pending:[]};
     if(this.holdsWakeLease(value.wake))return;
-    const pending=this.wakeCandidates(peer,value),own=!!pending.length,specific=['native','queue','embedded_queue'].includes(channel);
+    const candidates=this.wakeCandidates(peer,value);
+    const pending=batchId?candidates.filter(completion=>completion.batch===batchId):candidates;
+    const own=!!pending.length,specific=['native','queue','embedded_queue'].includes(channel);
     const keys=own&&specific?pending.map(completion=>completion.key):[];
-    const id=randomUUID();value.wake={id,channel,state:'submitting',at:Date.now(),own,keys,...(value.batchId?{batchId:value.batchId}:{})};
+    const id=randomUUID();
+    const resolvedBatch=batchId??selectBatch(value,candidates)?.id??value.batchId;
+    value.wake={id,channel,state:'submitting',at:Date.now(),own,keys,...(resolvedBatch?{batchId:resolvedBatch}:{})};
     this.inFlight.add(id);
     for(const completion of value.pending)if(keys.includes(completion.key))completion.notified=true;
-    if(keys.length)delete value.batchId;
-    this.store.setSetting(key(peer.id),value);return id;
+    this.save(peer,value);return id;
   }
   outcome(peer:Peer,id:string,state:Wake['state']|'not_submitted',turnId?:string):void{
     this.inFlight.delete(id);
     const value=this.get(peer);if(value?.wake?.id!==id)return;
     if(state==='not_submitted'){
       for(const completion of value.pending)if(value.wake.keys.includes(completion.key)&&!completion.offered)delete completion.notified;
-      value.batchId??=value.wake.batchId;delete value.wake;
+      delete value.wake;
     }else{value.wake.state=state;value.wake.at=Date.now();if(turnId)value.wake.turnId=turnId;}
-    this.store.setSetting(key(peer.id),value);
+    this.save(peer,value);
   }
   started(peer:Peer,synthetic=false):void{const value=this.get(peer);if(synthetic&&value?.wake){delete value.wake;this.store.setSetting(key(peer.id),value);}}
   consume(peer:Peer,context:string|undefined):string|undefined{

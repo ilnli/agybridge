@@ -148,7 +148,7 @@ async function serveOwnedBroker(home:string,writer:BrokerOwner,origin:ServiceOri
     process.stderr.write('协调器暂停：'+describeError(error)+'\n');
     terminate();
   };
-  try{const listening=await withBrokerStartup(home,origin,async()=>closing?undefined:server=await listenBroker(home,async(method,params)=>{
+  try{const listening=await withBrokerStartup(home,origin,async()=>closing?undefined:server=await listenBroker(home,async(method,params,socket)=>{
     if(closing)throw new BridgeError('stopping','协调器正在关闭。');
     try{checkWriter();}catch(error){fence(error);throw error;}
     if(!broker||!ready||!fullyStarted&&!STARTUP_SERVING_METHODS.has(method))throw new BridgeError('starting','协调器正在恢复，请稍后重试。');
@@ -170,7 +170,7 @@ async function serveOwnedBroker(home:string,writer:BrokerOwner,origin:ServiceOri
       try{return{stopping:true,notes:await stopping};}
       finally{setTimeout(()=>void close().catch(reportClose),20);}
     }
-    const result=await broker.dispatch(method,params);
+    const result=await broker.dispatch(method,params,socket?{connected:()=>!socket.destroyed}:undefined);
     return method==='ping'?{...result as object,handoff:{protocol:CUSTODY_PROTOCOL,...custodyResult,...(!fullyStarted?{pending:true}:{})}}:result;
   },undefined,writer),startupToken,true);if(!listening)return false;server=listening;}
   catch(error){

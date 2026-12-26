@@ -4,6 +4,8 @@
                                                                   
                                                   
 
+import type { RoutingProfileMode } from '../../types.js';
+
 export interface CooperationTipFacts {
   unpaired:boolean;
   elapsedMinutes:number;
@@ -14,6 +16,7 @@ export interface CooperationTipFacts {
   context?:{tokens:number;threshold:number};
   owedMessageIds?:string[];
   idleMessageIds?:string[];
+  routingMode?:RoutingProfileMode;
 }
 
                                                            
@@ -36,7 +39,8 @@ export function cooperationTipText(facts:CooperationTipFacts):string{
                                                                                                    
   if(facts.silence||facts.context||facts.unpaired){
     const ordinal=facts.silence&&facts.silence.ordinal>1?`tip ${facts.silence.ordinal}/3${facts.silence.ordinal===3?', last this stretch':''}: `:'';
-    asks.push(`${ordinal}recheck split per agybridge routing + any extra user rules: hand off partner-fit work or brief sync; solo ok if right`);
+    if(facts.routingMode==='autonomous')asks.push(`${ordinal}recheck whether splitting with your peer fits this task (autonomous mode — negotiate ownership/boundaries directly if helpful; solo ok if right)`);
+    else asks.push(`${ordinal}recheck split per agybridge routing + any extra user rules: hand off partner-fit work or brief sync; solo ok if right`);
   }
   return `agybridge tip: ${observed.join(', ')}; ${asks.join('; ')}`;
 }

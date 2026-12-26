@@ -6,6 +6,7 @@ import { STORAGE_SCHEMA_MARKER, writeSetting } from './settings.js';
 
 const VERSION = 5;
 export const RECONCILABLE_MESSAGE_STATES="('unknown','runtimeQueued')";
+export const ENDPOINT_MAY_BE_ACTIVE="CASE WHEN json_valid(data) THEN json_extract(data,'$.active')<>0 ELSE 1 END";
 
 export function initializeSchema(db: DatabaseSync): void {
   db.exec(                          embeddedSource("sql", `PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON`));
@@ -91,15 +92,18 @@ export function initializeSchema(db: DatabaseSync): void {
 }
 
 function ensureMessageIndexes(db:DatabaseSync):void{
-  if(db.prepare(                          embeddedSource("sql", `SELECT 1 FROM sqlite_schema WHERE type='index' AND name='messages_pair_order'`)).get())return;
+  const hasMessageIndex=!!db.prepare(                          embeddedSource("sql", `SELECT 1 FROM sqlite_schema WHERE type='index' AND name='messages_pair_order'`)).get();
+  const hasEndpointIndex=!!db.prepare(                          embeddedSource("sql", `SELECT 1 FROM sqlite_schema WHERE type='index' AND name='endpoint_active'`)).get();
+  if(hasMessageIndex&&hasEndpointIndex)return;
   const nested=db.isTransaction;
   if(!nested)db.exec(                          embeddedSource("sql", `BEGIN IMMEDIATE`));
   try{
-    db.exec(                          embeddedSource("sql", `CREATE INDEX IF NOT EXISTS messages_dispatch ON messages(state,recipient,pair_id)
+    if(!hasMessageIndex)db.exec(                          embeddedSource("sql", `CREATE INDEX IF NOT EXISTS messages_dispatch ON messages(state,recipient,pair_id)
         WHERE state='accepted' OR state IN ${RECONCILABLE_MESSAGE_STATES};
       CREATE INDEX IF NOT EXISTS messages_pair_sender_state ON messages(pair_id,sender,state);
       CREATE INDEX IF NOT EXISTS messages_pair_recipient_state ON messages(pair_id,recipient,state);
       CREATE INDEX IF NOT EXISTS messages_pair_order ON messages(pair_id)`));
+    if(!hasEndpointIndex)db.exec(`CREATE INDEX IF NOT EXISTS endpoint_active ON endpoints(peer_id,epoch) WHERE ${ENDPOINT_MAY_BE_ACTIVE}`);
     if(!nested)db.exec(                          embeddedSource("sql", `COMMIT`));
   }catch(error){if(!nested)rollbackSqlite(db);throw error;}
 }

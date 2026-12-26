@@ -4,7 +4,9 @@ import path from 'node:path';
 import fs, { writeFileSync,appendFileSync } from 'node:fs';
 import promises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { zstdCompressSync } from 'node:zlib';
 import { catchUpCodexHistory, readCodexHistory } from '../hosts/codex/codex-history.js';
+import { readSessionProfile } from '../hosts/codex/codex-session-profile.js';
 import { readCodexTurnEvidence } from '../hosts/codex/codex-turn-evidence.js';
 import { temporary } from './support/temporary.js';
 
@@ -355,4 +357,36 @@ test('普通输出按旧版解码结果保留检查点，跨块与缓存释放�
   appendFileSync(file,'"event_msg","payload":{"type":"task_started","turn_id":"next-turn"}}\n','utf8');
   const finished=await readCodexHistory(file,sessionId,{checkpoint:true,resume:result.checkpoint});
   assert.equal(finished.complete,true);assert.equal(finished.checkpoint,undefined);assert.deepEqual(finished.receipts,receipts);assert.deepEqual(finished.calls,expectedCalls);
+});
+
+test('支持读取 .jsonl.zst 压缩 rollout 历史（含 since 过滤与缓存命中）和会话配置',async t=>{
+  const dir=temporary(t),file=path.join(dir,'rollout-2026-zstd.jsonl.zst'),sessionId='zstd-thread';
+  const rows=[
+    {timestamp:'2026-12-01T00:00:00Z',type:'session_meta',payload:{id:sessionId,cwd:'/repo',cli_version:'0.179.0'}},
+    {timestamp:'2026-12-01T00:01:00Z',type:'turn_context',payload:{model:'gpt-6.3-astra',effort:'high'}},
+    {timestamp:'2026-12-01T00:01:01Z',type:'event_msg',payload:{type:'task_started',turn_id:'t-old'}},
+    {timestamp:'2026-12-01T00:01:02Z',type:'response_item',payload:{type:'function_call',name:'receive_messages',namespace:'agy',call_id:'call-old'}},
+    {timestamp:'2026-12-01T00:01:03Z',type:'response_item',payload:{type:'function_call_output',call_id:'call-old',output:JSON.stringify({messages:[{message_id:'msg-old'}]})}},
+    {timestamp:'2026-12-01T00:05:00Z',type:'event_msg',payload:{type:'task_started',turn_id:'t-new'}},
+    {timestamp:'2026-12-01T00:05:01Z',type:'response_item',payload:{type:'function_call',name:'receive_messages',namespace:'agy',call_id:'call-new'}},
+    {timestamp:'2026-12-01T00:05:02Z',type:'response_item',payload:{type:'function_call_output',call_id:'call-new',output:JSON.stringify({messages:[{message_id:'msg-new'}]})}},
+  ];
+  writeFileSync(file,zstdCompressSync(Buffer.from(rows.map(row=>JSON.stringify(row)).join('\n')+'\n','utf8')));
+
+  const full=await readCodexHistory(file,sessionId);
+  assert.equal(full.status,'supported');
+  assert.equal(full.complete,true);
+  assert.deepEqual(full.receipts.map(r=>r.messageId),['msg-old','msg-new']);
+
+  const cached=await readCodexHistory(file,sessionId);
+  assert.equal(cached.bytesRead,0);
+
+  const filtered=await readCodexHistory(file,sessionId,{since:Date.parse('2026-12-01T00:04:00Z')});
+  assert.deepEqual(filtered.receipts.map(r=>r.messageId),['msg-new']);
+
+  const profile=await readSessionProfile(file,sessionId);
+  assert.equal(profile.verified,true);
+  assert.equal(profile.complete,true);
+  assert.equal(profile.meta.cli_version,'0.179.0');
+  assert.equal(profile.settings.model,'gpt-6.3-astra');
 });

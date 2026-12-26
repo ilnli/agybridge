@@ -1,5 +1,5 @@
 import path from 'node:path';
-import {existsSync,readdirSync,unlinkSync} from 'node:fs';
+import {existsSync,readdirSync,statSync,unlinkSync,type BigIntStats} from 'node:fs';
 import {isDeepStrictEqual} from 'node:util';
 import {managedRuntimes} from '../managed-runtimes.js';
 import {atomicJson,readJson,sameDirectory} from '../../shared/files.js';
@@ -38,14 +38,50 @@ export function publishCodexHookRefresh(home:string,value:CodexHookRefresh):void
   atomicJson(file,value,{exclusive:true});
 }
 
+function parseCodexHookRefresh(file:string,name:string):CodexHookRefresh{
+  const value=readJson<CodexHookRefresh>(file);
+  if(value.version!==1||value.id+'.json'!==name||typeof value.configHome!=='string'||!Array.isArray(value.runtimes)||value.runtimes.some(runtime=>!runtime||typeof runtime.id!=='string'||typeof runtime.endpoint!=='string'))throw new BridgeError('hooks_refresh_record_invalid','Codex 插件刷新记录版本或身份无效：'+file);
+  return value;
+}
+
+const sameRefreshStat=(a:BigIntStats,b:BigIntStats)=>a.dev===b.dev&&a.ino===b.ino&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
+
+export class CodexHookRefreshReader {
+  private cache=new Map<string,{stat:BigIntStats;value:CodexHookRefresh}>();
+  read(home:string,onError?:(file:string,error:unknown)=>void):CodexHookRefreshRecord[]{
+    const root=directory(home);
+    if(!existsSync(root)){this.cache.clear();return[];}
+    const seen=new Set<string>();
+    const records=readdirSync(root).filter(name=>/^[a-f0-9-]{36}\.json$/i.test(name)).flatMap(name=>{
+      const file=path.join(root,name);
+      seen.add(file);
+      try{
+        const stat=statSync(file,{bigint:true});
+        const cached=this.cache.get(file);
+        if(cached&&sameRefreshStat(cached.stat,stat))return[{file,value:cached.value}];
+        const value=parseCodexHookRefresh(file,name);
+        this.cache.delete(file);
+        this.cache.set(file,{stat,value});
+        while(this.cache.size>256)this.cache.delete(this.cache.keys().next().value!);
+        return[{file,value}];
+      }catch(error){
+        this.cache.delete(file);
+        if(!onError)throw error;
+        onError(file,error);
+        return[];
+      }
+    });
+    for(const file of this.cache.keys())if(!seen.has(file))this.cache.delete(file);
+    return records;
+  }
+}
+
 export function codexHookRefreshRecords(home:string,onError?:(file:string,error:unknown)=>void):CodexHookRefreshRecord[]{
   const root=directory(home);
   return(existsSync(root)?readdirSync(root):[]).filter(name=>/^[a-f0-9-]{36}\.json$/i.test(name)).map(name=>{
     const file=path.join(root,name);
     try{
-      const value=readJson<CodexHookRefresh>(file);
-      if(value.version!==1||value.id+'.json'!==name||typeof value.configHome!=='string'||!Array.isArray(value.runtimes)||value.runtimes.some(runtime=>!runtime||typeof runtime.id!=='string'||typeof runtime.endpoint!=='string'))throw new BridgeError('hooks_refresh_record_invalid','Codex 插件刷新记录版本或身份无效：'+file);
-      return[{file,value}];
+      return[{file,value:parseCodexHookRefresh(file,name)}];
     }catch(error){if(!onError)throw error;onError(file,error);return[];}
   }).flat();
 }

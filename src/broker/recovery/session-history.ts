@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { AGY_APP_DATA_SUBDIRS, findAgySessionEvidence } from '../../shared/local-paths.js';
+import { zstdRolloutPath } from '../../hosts/history-layout.js';
+import { readCodexRolloutHeader } from '../../hosts/codex/codex-rollout.js';
 import type { Store } from '../../storage/store.js';
 import type { Endpoint, Host, Peer } from '../../types.js';
 
@@ -9,7 +11,7 @@ export interface SessionHistoryOptions {fresh?:boolean}
 export const sessionHistoryKey=(peerId:string):string=>'sessionHistory:'+peerId;
 
 interface DirectoryIdentity {dev:string;ino:string;birthtime:string}
-interface HistoryProof {host:Host;sessionId:string;configHome:string;realHome:string;file:string;observedFile?:string;compressedFile?:string;stores:string[];storePaths?:Record<string,string>;storeIdentities?:Record<string,DirectoryIdentity>}
+interface HistoryProof {host:Host;sessionId:string;configHome:string;realHome:string;file:string;observedFile?:string;compressedFile?:string;stores:string[];storePaths?:Record<string,string>;storeIdentities?:Record<string,DirectoryIdentity>;missingRetryAt?:number;missingChecks?:number}
 interface AccessibleStores {names:string[];paths:Record<string,string>;identities:Record<string,DirectoryIdentity>}
 interface NativeIdentity {ids:string[];unknown:boolean}
 interface HistorySnapshot {sessions:Map<string,Set<string>>;compressed:Set<string>;unknown:boolean;complete:boolean;at:number}
@@ -17,7 +19,7 @@ interface HistoryCache {snapshot?:HistorySnapshot;failures:number;retryAt:number
 interface HistoryResult {state:SessionHistoryState;file?:string;compressedFile?:string}
 type NativeEndpoint=Endpoint&{nativeSession?:{transcriptPath?:string}};
 type Identity='match'|'other'|'unknown';
-const HEAD_BYTES=64*1024,HEAD_LINES=64,SEARCH_ENTRIES=1024,SEARCH_BYTES=8*1024*1024,CACHE_HOMES=16,MISSING_TTL=30000;
+const HEAD_BYTES=64*1024,HEAD_LINES=64,SEARCH_ENTRIES=1024,SEARCH_BYTES=8*1024*1024,CACHE_HOMES=16,MISSING_TTL=30000,MISSING_INITIAL_BACKOFF_MS=30_000,MISSING_REPEAT_BACKOFF_MS=10*60_000;
 const scans=new WeakMap<Store,Map<string,HistoryCache>>();
 const verifications=new WeakMap<Store,Map<string,Promise<SessionHistoryState>>>();
 const pathKey=(value:string)=>process.platform==='win32'?path.resolve(value).toLowerCase():path.resolve(value);
@@ -144,7 +146,21 @@ async function scanHistory(proof:HistoryProof,stores:AccessibleStores):Promise<H
       if(entry.isDirectory()){if(!auxiliaryDirectory(proof,file))pending.push(file);continue;}
       if(!entry.isFile()){snapshot.unknown=true;continue;}
       if(entry.name!==path.basename(proof.file)&&!/\.jsonl(?:\.|$)/i.test(entry.name))continue;
-      if(/\.jsonl\.(?:gz|gzip|zst|zstd|xz|bz2|br|zip|lz4|lzma)$/i.test(entry.name)){snapshot.compressed.add(file);continue;}
+      if(/\.jsonl\.(?:gz|gzip|zst|zstd|xz|bz2|br|zip|lz4|lzma)$/i.test(entry.name)){
+        if(proof.host==='codex'&&zstdRolloutPath(entry.name)){
+          try{
+            const stamp=fileStamp(fs.lstatSync(file,{bigint:true}));
+            const header=await readCodexRolloutHeader(file,undefined,performance.now()+4000);
+            if(fileStamp(fs.lstatSync(file,{bigint:true}))!==stamp)throw new Error('读取期间压缩历史发生变化');
+            if(header?.meta?.id&&typeof header.meta.id==='string'){
+              let files=snapshot.sessions.get(header.meta.id);if(!files){files=new Set();snapshot.sessions.set(header.meta.id,files);}files.add(file);
+              if(header.meta.id===proof.sessionId){snapshot.compressed.add(file);snapshot.at=Date.now();return snapshot;}
+              continue;
+            }
+          }catch{}
+        }
+        snapshot.compressed.add(file);continue;
+      }
       const stamp=fileStamp(fs.lstatSync(file,{bigint:true})),identity=readIdentity(file,proof.host,budget);
       if(fileStamp(fs.lstatSync(file,{bigint:true}))!==stamp)throw new Error('读取期间历史发生变化');
       snapshot.unknown||=identity.unknown;
@@ -174,15 +190,29 @@ function plainHistory(proof:HistoryProof,file:string):HistoryResult|undefined{
   }catch(error){if(!missing(error))throw error;}
 }
 
+function knownPaths(proof:HistoryProof){
+  const plain=new Set([proof.file,proof.observedFile].filter((file):file is string=>!!file));
+  const compressed=new Set<string>();
+  if(proof.host==='codex')for(const file of plain)if(file.endsWith('.jsonl'))compressed.add(file+'.zst');
+  if(proof.compressedFile)compressed.add(proof.compressedFile);
+  return{plain,compressed};
+}
+
 function knownHistory(proof:HistoryProof):HistoryResult|undefined{
   if(proof.host==='agy'&&findAgySessionEvidence(proof.realHome,proof.sessionId).length>1)return{state:'unknown'};
-  for(const file of new Set([proof.file,proof.observedFile].filter((file):file is string=>!!file))){const result=plainHistory(proof,file);if(result)return result;}
-  if(proof.compressedFile){
+  const {plain,compressed}=knownPaths(proof);
+  for(const file of plain){const result=plainHistory(proof,file);if(result)return result;}
+  for(const file of compressed){
     try{
-      if(!withinStores(proof,fs.realpathSync.native(proof.compressedFile))||!fs.statSync(proof.compressedFile).isFile())return{state:'unknown'};
-      return{state:'present',compressedFile:proof.compressedFile};
+      if(!withinStores(proof,fs.realpathSync.native(file))||!fs.lstatSync(file).isFile())return{state:'unknown'};
+      return{state:'present',compressedFile:file};
     }catch(error){if(!missing(error))throw error;}
   }
+}
+
+export function sessionHistoryCandidate(store:Store,peer:Peer,endpoint:Endpoint):boolean{
+  const {file,compressedFile}=evaluateSessionHistory(store,peer,endpoint);
+  return !!file||peer.host==='codex'&&!!compressedFile&&zstdRolloutPath(compressedFile);
 }
 
 function compressedMatches(proof:HistoryProof,file:string):boolean{
@@ -194,7 +224,13 @@ function snapshotResult(proof:HistoryProof,snapshot:HistorySnapshot):HistoryResu
   // A native conversation database can outlive its transcript. Never use it as a transcript path.
   const agyEvidence=proof.host==='agy'?findAgySessionEvidence(proof.realHome,proof.sessionId):[];
   if(agyEvidence.length>1)return{state:'unknown'};
-  for(const file of snapshot.sessions.get(proof.sessionId)??[]){const result=plainHistory(proof,file);if(result)return result;}
+  for(const file of snapshot.sessions.get(proof.sessionId)??[]){
+    if(proof.host==='codex'&&zstdRolloutPath(file)){
+      try{if(withinStores(proof,fs.realpathSync.native(file))&&fs.lstatSync(file).isFile())return{state:'present',compressedFile:pathKey(file)};}catch(error){if(!missing(error))throw error;}
+      continue;
+    }
+    const result=plainHistory(proof,file);if(result)return result;
+  }
   for(const file of snapshot.compressed){
     if(compressedMatches(proof,file)){
       try{if(fs.lstatSync(file).isFile())return{state:'present',compressedFile:pathKey(file)};}catch(error){if(!missing(error))throw error;}
@@ -206,7 +242,8 @@ function snapshotResult(proof:HistoryProof,snapshot:HistorySnapshot):HistoryResu
 
 function rememberFound(store:Store,peer:Peer,proof:HistoryProof,result:HistoryResult):HistoryResult{
   if(result.file||result.compressedFile){
-    const observed=result.file&&pathKey(result.file),next={...proof,observedFile:observed===proof.file?undefined:observed,compressedFile:result.compressedFile};
+    const observed=result.file&&pathKey(result.file),next:HistoryProof={...proof,observedFile:observed===proof.file?undefined:observed,compressedFile:result.compressedFile};
+    delete next.missingRetryAt;delete next.missingChecks;
     if(JSON.stringify(next)!==JSON.stringify(proof))store.setSetting(sessionHistoryKey(peer.id),next);
   }
   return result;
@@ -244,7 +281,8 @@ export function sessionHistoryPath(store:Store,peer:Peer,endpoint:Endpoint,_opti
 export function sessionHistoryNeedsVerification(store:Store,peer:Peer,endpoint:Endpoint):boolean{
   try{
     let proof=scopedProof(store,peer,endpoint);if(!proof)return false;
-    for(const file of new Set([proof.file,proof.observedFile,proof.compressedFile].filter((file):file is string=>!!file))){
+    const {plain,compressed}=knownPaths(proof);
+    for(const file of [...plain,...compressed]){
       if(!path.isAbsolute(file))return false;
       try{fs.lstatSync(file);return false;}catch(error){if(!missing(error))return false;}
     }
@@ -255,12 +293,13 @@ export function sessionHistoryNeedsVerification(store:Store,peer:Peer,endpoint:E
     const discovered=new Set(snapshot?.sessions.get(proof.sessionId));
     for(const file of snapshot?.compressed??[])if(compressedMatches(proof,file))discovered.add(file);
     for(const file of discovered){try{fs.lstatSync(file);return false;}catch(error){if(!missing(error))return false;}}
-    return Date.now()>=cache.retryAt;
+    return Date.now()>=Math.max(cache.retryAt,proof.missingRetryAt??0);
   }catch{return false;}
 }
 
 function verificationScope(peer:Peer,endpoint:Endpoint,proof:HistoryProof):string{
-  return JSON.stringify([peer.id,peer.host,peer.sessionId,peer.kind,peer.owner,peer.rootPeerId,peer.rootBinding,proof,{
+  const {missingChecks:_checks,missingRetryAt:_retry,...identityProof}=proof;
+  return JSON.stringify([peer.id,peer.host,peer.sessionId,peer.kind,peer.owner,peer.rootPeerId,peer.rootBinding,identityProof,{
     peerId:endpoint.peerId,epoch:endpoint.epoch,mode:endpoint.mode,address:endpoint.address,pid:endpoint.pid,procStart:endpoint.procStart,
     configHome:endpoint.configHome,native:endpoint.native,bridge:endpoint.bridge,bindingEpoch:endpoint.bindingEpoch,runtimeId:endpoint.runtimeId,
     active:endpoint.active,launchProfileId:endpoint.launchProfileId,processKind:endpoint.processKind,daemon:endpoint.daemon,transcriptPath:nativeFile(endpoint),
@@ -273,8 +312,15 @@ async function verifyScopedHistory(store:Store,peer:Peer,endpoint:Endpoint,proof
                                            
     if(!current||verificationScope(peer,endpoint,current)!==scope||!after||!sameStores(proof,after)||after.names.length!==stores.names.length)throw new Error('核验期间历史范围发生变化');
     const result=snapshotResult(current,snapshot);cache.snapshot=snapshot;
-    if(result.state==='unknown'){cache.failures=Math.min(cache.failures+1,6);cache.retryAt=Date.now()+Math.min(15000*2**(cache.failures-1),300000);}
-    else{cache.failures=0;cache.retryAt=0;}
+    if(result.state==='unknown'){
+      cache.failures=Math.min(cache.failures+1,6);cache.retryAt=Date.now()+Math.min(15000*2**(cache.failures-1),300000);
+    }else if(result.state==='missing'){
+      const checks=(current.missingChecks??0)+1;
+      const delayMs=checks===1?MISSING_INITIAL_BACKOFF_MS:MISSING_REPEAT_BACKOFF_MS;
+      store.setSetting(sessionHistoryKey(peer.id),{...current,missingChecks:checks,missingRetryAt:Date.now()+delayMs});
+      cache.failures=0;cache.retryAt=0;
+      return'missing';
+    }else{cache.failures=0;cache.retryAt=0;}
     return rememberFound(store,peer,current,result).state;
   }catch{
     cache.snapshot=undefined;cache.failures=Math.min(cache.failures+1,6);cache.retryAt=Date.now()+Math.min(15000*2**(cache.failures-1),300000);
@@ -286,6 +332,10 @@ async function verifyScopedHistory(store:Store,peer:Peer,endpoint:Endpoint,proof
 export function verifySessionHistory(store:Store,peer:Peer,endpoint:Endpoint,options:SessionHistoryOptions={}):Promise<SessionHistoryState>{
   try{
     let proof=scopedProof(store,peer,endpoint);if(!proof)return Promise.resolve('unknown');
+    if(options.fresh&&(proof.missingRetryAt!==undefined||proof.missingChecks!==undefined)){
+      proof={...proof};delete proof.missingRetryAt;delete proof.missingChecks;
+      store.setSetting(sessionHistoryKey(peer.id),proof);
+    }
     const known=knownHistory(proof);
     if(known&&(!options.fresh||!known.compressedFile))return Promise.resolve(rememberFound(store,peer,proof,known).state);
     const stores=accessibleStores(proof.realHome,peer.host,proof.stores);if(!stores||!sameStores(proof,stores))return Promise.resolve('unknown');
@@ -293,7 +343,7 @@ export function verifySessionHistory(store:Store,peer:Peer,endpoint:Endpoint,opt
     const scope=verificationScope(peer,endpoint,proof);let pending=verifications.get(store);
     if(!pending){pending=new Map();verifications.set(store,pending);}
     const active=pending.get(scope);if(active)return active;
-    const cache=cacheFor(store,proof,stores);if(!options.fresh&&Date.now()<cache.retryAt)return Promise.resolve('unknown');
+    const cache=cacheFor(store,proof,stores);if(!options.fresh&&Date.now()<Math.max(cache.retryAt,proof.missingRetryAt??0))return Promise.resolve('unknown');
     const jobs=pending,result=verifyScopedHistory(store,peer,endpoint,proof,stores,cache,scope).finally(()=>jobs.delete(scope));
     jobs.set(scope,result);return result;
   }catch{return Promise.resolve('unknown');}

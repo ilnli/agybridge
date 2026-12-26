@@ -91,7 +91,7 @@ export async function hook(host:Host,input:any,provided:(ack:()=>Promise<void>)=
     }
     if(!isSubagent&&(!actor||!actor.binding)&&sessionId){
       try{
-        const current=await brokerCall<{binding?:Actor['binding']}>('context.lookup',{host:'agy',configHome,pid:runtime.pid,procStart:runtime.procStart,session_id:sessionId,...(runtime.gui?{threadId:sessionId}:{}),boundary_started_at:startedAt},{start:false,timeout:2000});
+        const current=await brokerCall<{binding?:Actor['binding']}>('context.lookup',{host:'agy',configHome,pid:runtime.pid,procStart:runtime.procStart,session_id:sessionId,...(runtime.gui||runtime.sharedServer?{threadId:sessionId}:{}),boundary_started_at:startedAt},{start:false,timeout:2000});
         if(current.binding)actor=actor?{...actor,binding:current.binding}:{host:'agy',sessionId,callId:randomUUID(),binding:current.binding};
       }catch(error){
         if(!['ENOENT','ECONNREFUSED','EPIPE','disconnected','broker_timeout','timeout','starting'].includes((error as {code?:string}).code??''))throw error;
@@ -195,7 +195,7 @@ export async function hook(host:Host,input:any,provided:(ack:()=>Promise<void>)=
   }
   input.agybridge_timing={identityMs,registrationMs:performance.now()-registrationStartedAt,elapsedBeforeBrokerMs:execution.elapsedMs===undefined?performance.now():execution.elapsedMs+identityMs+performance.now()-began};
   let result:any,notices:RuntimeNotice[]=[];
-  try{result=await brokerCall('hook',{...input,agybridge_rule_output_started_at:startedAt},{timeout:2000,start:event==='SessionStart'});}
+  try{result=await brokerCall('hook',{...input,agybridge_rule_output_started_at:startedAt},{start:event==='SessionStart'});}
   catch(error){
     if(!monitor)throw error;
     if(event==='UserPromptSubmit'&&isEmbeddedWake(input.prompt))return{continue:false};

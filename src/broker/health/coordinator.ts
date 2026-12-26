@@ -362,7 +362,8 @@ export class BrokerHealthCoordinator {
         health=current?{...health,tools:[...pending.tools],state:pending.tools.length?'waitingTool':'silent',progressEvidence:health.progressEvidence!==false&&pending.complete}:{...health,progressEvidence:false};
       }
       if(!health||peer.host!=='codex'||!peer.sessionId||!endpoint?.configHome||!endpoint.pid)return health;
-      return withModelRequest(health,this.modelRequests.read(endpoint.configHome,peer.sessionId,health.turnId,endpoint.pid));
+      const completedAt=['ready','failed'].includes(health.state)?health.lastEventAt:undefined;
+      return withModelRequest(health,this.modelRequests.read(endpoint.configHome,peer.sessionId,health.turnId,endpoint.pid,completedAt));
     }
 
   private pendingToolScope(peer:Peer,endpoint:Endpoint|undefined,health:TurnHealth):string{

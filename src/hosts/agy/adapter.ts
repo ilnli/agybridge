@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { BridgeError, DeliveryError, describeError } from '../../shared/errors.js';
+import { delay } from '../../shared/time.js';
 import { sameDirectory } from '../../shared/files.js';
 import { agyAppDataDir, agyHome, findAgySessionAppDataDirs, resolveAgyAppDataDir } from '../../shared/local-paths.js';
 import { prepareOwnedLaunch, recordHostLaunch, selectHostLaunch, spawnSelectedHost } from '../host-launch.js';
@@ -45,9 +46,10 @@ interface ManagedAgySession {
 
 const AGY_ACP_SYSTEM_APPEND='You are running as a background Antigravity (AGY) partner in agybridge paired with Codex. Reply to partner messages via the codex MCP tools (mcp_codex_send_message / mcp_codex_answer_question) and include in_reply_to when answering a Codex task message. Do not call wait_partner in background mode.';
 export const AGY_ACP_EAGER_MCP_SERVERS=['codex'] as const;
-export function agyAcpSessionMeta():Record<string,unknown>{
+export function agyAcpSessionMeta(routingPrompt?:string):Record<string,unknown>{
+  const append=routingPrompt?.trim()?`${AGY_ACP_SYSTEM_APPEND}\n\n${routingPrompt.trim()}`:AGY_ACP_SYSTEM_APPEND;
   return{
-    systemPrompt:{append:AGY_ACP_SYSTEM_APPEND},
+    systemPrompt:{append},
     antigravity:{eagerMcpServers:[...AGY_ACP_EAGER_MCP_SERVERS]},
   };
 }
@@ -110,7 +112,7 @@ async function applyMode(client:AcpClient,sessionId:string,mode:string|undefined
   throw new BridgeError('agy_mode_unsupported','AGY 会话没有提供所请求的模式：'+mode);
 }
 
-function formatPartnerEnvelope(message:DeliveryMessage,sender:Peer):string{
+export function formatPartnerEnvelope(message:DeliveryMessage,sender:Peer):string{
   if(message.notice){
     return message.body;
   }
@@ -122,12 +124,38 @@ function formatPartnerEnvelope(message:DeliveryMessage,sender:Peer):string{
     ...(message.replyExpected?['reply_expected="true"']:[]),
     ...(message.via?[`via="${message.via}"`]:[]),
   ].join(' ');
-  return `<partner-message ${attrs}>\n${message.body}\n</partner-message>`;
+  const envelope=`<partner-message ${attrs}>\n${message.body}\n</partner-message>`;
+  return message.routingNotice?.trim()?`${message.routingNotice.trim()}\n\n${envelope}`:envelope;
+}
+
+const AGY_TRANSIENT_CODES=new Set(['acp_timeout','acp_closed','acp_exited','ECONNRESET','ETIMEDOUT','EPIPE','EAI_AGAIN']);
+const AGY_DETERMINISTIC_CODES=new Set(['-32602','-32002','original_home_changed','agy_session_ambiguous','session_changed','agy_mode_unsupported','agy_permission_changed','agy_launch_failed']);
+const AGY_RETRY_DELAYS_MS=[500,1500] as const;
+
+export function isTransientAgyError(error:unknown):boolean{
+  const code=String((error as {acpCode?:unknown;code?:unknown})?.acpCode??(error as {code?:unknown})?.code??'');
+  if(AGY_DETERMINISTIC_CODES.has(code))return false;
+  if(AGY_TRANSIENT_CODES.has(code))return true;
+  const message=describeError(error);
+  return /\b(?:temporarily unavailable|connection reset|network error|timeout|timed out|deadline exceeded|unavailable|rate limit|503|502|504|auth.*transient|refresh.*failed)\b/i.test(message);
+}
+
+async function retryAgyTransient<T>(operation:()=>Promise<T>,guard?:()=>void):Promise<T>{
+  for(let attempt=0;;attempt++){
+    guard?.();
+    try{return await operation();}
+    catch(error){
+      if(attempt>=AGY_RETRY_DELAYS_MS.length||!isTransientAgyError(error))throw error;
+      guard?.();
+      await delay(AGY_RETRY_DELAYS_MS[attempt]!);
+    }
+  }
 }
 
 export class AgyAdapter extends EventEmitter {
   private sessions=new Map<string,ManagedAgySession>();
   modelProfile?:(peer:Peer)=>ModelProfile;
+  routingPrompt?:(peer:Peer)=>string|undefined;
   constructor(private config:BridgeConfig,private home:string){super();}
 
   private sessionByPeer(peerId:string):ManagedAgySession|undefined{
@@ -336,14 +364,19 @@ export class AgyAdapter extends EventEmitter {
   private async applyProfile(client:AcpClient,sessionId:string,profile?:ModelProfile):Promise<{model?:string;effort?:string|number}>{
     if(!profile)return{};
     let latest:AcpConfigOption[]|undefined;
-    if(profile.model!==undefined){
-      const result=await client.setConfigOption(sessionId,'model',profile.model);
-      latest=result.configOptions??latest;
-    }
-    if(profile.effort!==undefined){
-      const result=await client.setConfigOption(sessionId,'thought_level',String(profile.effort));
-      latest=result.configOptions??latest;
-    }
+    const setOption=async(configId:string,value:string)=>{
+      try{
+        const result=await client.setConfigOption(sessionId,configId,value);
+        if(!result?.configOptions)throw Object.assign(new DeliveryError('agy_profile_unverified','AGY 未返回当前模型设置。',true),{phase:'prepare'});
+        latest=result.configOptions;
+      }catch(error){
+        const code=String((error as {acpCode?:unknown;code?:unknown})?.acpCode??(error as {code?:unknown})?.code??'');
+        if(code==='-32601'||code==='-32602')throw new BridgeError('agy_profile_unsupported',`AGY 当前会话不支持所请求的设置（${configId}=${value}）：${describeError(error)}`);
+        throw error;
+      }
+    };
+    if(profile.model!==undefined)await setOption('model',profile.model);
+    if(profile.effort!==undefined)await setOption('thought_level',String(profile.effort));
     return extractProfile({configOptions:latest});
   }
 
@@ -388,48 +421,55 @@ export class AgyAdapter extends EventEmitter {
     guard?.();
     await beforeCreate?.();
     const permission=sourcePermission==='bypass'?'bypass':sourcePermission==='prompting'?'prompting':'unknown';
-    const spawned=await this.spawnClient(peer,undefined,permission);
-    try{
-      guard?.();
-      await spawned.client.initialize();
-      const created=await spawned.client.newSession({
-        cwd:peer.cwd,
-        mcpServers:this.acpMcpServers(spawned.configHome),
-        _meta:agyAcpSessionMeta(),
-      });
-      if(!created.sessionId)throw new BridgeError('agy_launch_failed','AGY ACP 未返回有效的 sessionId。');
-      const requested=profile??this.modelProfile?.(peer);
-      const applied=requested&&(requested.model!==undefined||requested.effort!==undefined)
-        ?await this.applyProfile(spawned.client,created.sessionId,requested)
-        :{};
-      const initial=extractProfile(created);
-      const session:ManagedAgySession={
-        peerId:peer.id,
-        sessionId:created.sessionId,
-        configHome:spawned.configHome,
-        appDataDir:spawned.appDataDir,
-        cwd:peer.cwd,
-        client:spawned.client,
-        pid:spawned.pid,
-        procStart:spawned.procStart,
-        epoch:`agy-acp:${spawned.pid}:${spawned.procStart}:${created.sessionId}`,
-        permission,
-        advertised:created,
-        mode:await applyMode(spawned.client,created.sessionId,mode,created),
-        model:applied.model??initial.model,
-        effort:applied.effort??initial.effort,
-        tools:new Map(),
-        toolStates:new Map(),
-        completedTools:0,
-        pendingPermissions:new Map(),
-      };
-      this.sessions.set(peer.id,session);
-      this.wireSession(session);
-      return this.registrationFor(session);
-    }catch(error){
-      spawned.client.close();
-      throw error;
-    }
+    return retryAgyTransient(async()=>{
+      const spawned=await this.spawnClient(peer,undefined,permission);
+      try{
+        guard?.();
+        await spawned.client.initialize();
+        const created=await spawned.client.newSession({
+          cwd:peer.cwd,
+          mcpServers:this.acpMcpServers(spawned.configHome),
+          _meta:agyAcpSessionMeta(this.routingPrompt?.(peer)),
+        });
+        if(!created.sessionId)throw new BridgeError('agy_launch_failed','AGY ACP 未返回有效的 sessionId。');
+        const requested=profile??this.modelProfile?.(peer);
+        let applied:{model?:string;effort?:string|number}={};
+        if(requested&&(requested.model!==undefined||requested.effort!==undefined)){
+          try{applied=await this.applyProfile(spawned.client,created.sessionId,requested);}
+          catch(error){
+            if(!(error instanceof BridgeError)||!['agy_profile_unsupported','agy_profile_unverified'].includes(error.code))throw error;
+            this.emit('diagnostic',describeError(error));
+          }
+        }
+        const initial=extractProfile(created);
+        const session:ManagedAgySession={
+          peerId:peer.id,
+          sessionId:created.sessionId,
+          configHome:spawned.configHome,
+          appDataDir:spawned.appDataDir,
+          cwd:peer.cwd,
+          client:spawned.client,
+          pid:spawned.pid,
+          procStart:spawned.procStart,
+          epoch:`agy-acp:${spawned.pid}:${spawned.procStart}:${created.sessionId}`,
+          permission,
+          advertised:created,
+          mode:await applyMode(spawned.client,created.sessionId,mode,created),
+          model:applied.model??initial.model,
+          effort:applied.effort??initial.effort,
+          tools:new Map(),
+          toolStates:new Map(),
+          completedTools:0,
+          pendingPermissions:new Map(),
+        };
+        this.sessions.set(peer.id,session);
+        this.wireSession(session);
+        return this.registrationFor(session);
+      }catch(error){
+        spawned.client.close();
+        throw error;
+      }
+    },guard);
   }
 
   async wake(
@@ -453,53 +493,55 @@ export class AgyAdapter extends EventEmitter {
     }
     guard?.();
     await beforeLaunch?.();
-    const spawned=await this.spawnClient(peer,affinity?.configHome??endpoint?.configHome,peer.permission,affinity,{sessionId:peer.sessionId,endpoint});
-    try{
-      guard?.();
-      await spawned.client.initialize();
-      const mcpServers=this.acpMcpServers(spawned.configHome);
-      const meta=agyAcpSessionMeta();
-      let resumed:AcpSessionResult;
+    return retryAgyTransient(async()=>{
+      const spawned=await this.spawnClient(peer,affinity?.configHome??endpoint?.configHome,peer.permission,affinity,{sessionId:peer.sessionId!,endpoint});
       try{
-        resumed=await spawned.client.resumeSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers,_meta:meta});
-      }catch(resumeError){
+        guard?.();
+        await spawned.client.initialize();
+        const mcpServers=this.acpMcpServers(spawned.configHome);
+        const meta=agyAcpSessionMeta(this.routingPrompt?.(peer));
+        let resumed:AcpSessionResult;
         try{
-          resumed=await spawned.client.loadSession({sessionId:peer.sessionId,cwd:peer.cwd,mcpServers,_meta:meta});
-        }catch(loadError){
-          const missing=[resumeError,loadError].find(error=>error instanceof BridgeError&&error.code==='-32002');
-          if(missing)throw new BridgeError('session_not_found',describeError(missing));
-          throw loadError;
+          resumed=await spawned.client.resumeSession({sessionId:peer.sessionId!,cwd:peer.cwd,mcpServers,_meta:meta});
+        }catch(resumeError){
+          try{
+            resumed=await spawned.client.loadSession({sessionId:peer.sessionId!,cwd:peer.cwd,mcpServers,_meta:meta});
+          }catch(loadError){
+            const missing=[resumeError,loadError].find(error=>error instanceof BridgeError&&error.code==='-32002');
+            if(missing)throw new BridgeError('session_not_found',describeError(missing));
+            throw loadError;
+          }
         }
+        if(resumed.sessionId&&resumed.sessionId!==peer.sessionId)throw new BridgeError('session_changed','AGY ACP 返回了不同的会话 ID。');
+        const profile=extractProfile(resumed);
+        const session:ManagedAgySession={
+          peerId:peer.id,
+          sessionId:peer.sessionId!,
+          configHome:spawned.configHome,
+          appDataDir:spawned.appDataDir,
+          cwd:peer.cwd,
+          client:spawned.client,
+          pid:spawned.pid,
+          procStart:spawned.procStart,
+          epoch:`agy-acp:${spawned.pid}:${spawned.procStart}:${peer.sessionId}`,
+          permission:peer.permission,
+          advertised:resumed,
+          mode:await applyMode(spawned.client,peer.sessionId!,mode,resumed),
+          model:profile.model??peer.model,
+          effort:profile.effort??peer.effort,
+          tools:new Map(),
+          toolStates:new Map(),
+          completedTools:0,
+          pendingPermissions:new Map(),
+        };
+        this.sessions.set(peer.id,session);
+        this.wireSession(session);
+        return this.registrationFor(session);
+      }catch(error){
+        spawned.client.close();
+        throw error;
       }
-      if(resumed.sessionId&&resumed.sessionId!==peer.sessionId)throw new BridgeError('session_changed','AGY ACP 返回了不同的会话 ID。');
-      const profile=extractProfile(resumed);
-      const session:ManagedAgySession={
-        peerId:peer.id,
-        sessionId:peer.sessionId,
-        configHome:spawned.configHome,
-        appDataDir:spawned.appDataDir,
-        cwd:peer.cwd,
-        client:spawned.client,
-        pid:spawned.pid,
-        procStart:spawned.procStart,
-        epoch:`agy-acp:${spawned.pid}:${spawned.procStart}:${peer.sessionId}`,
-        permission:peer.permission,
-        advertised:resumed,
-        mode:await applyMode(spawned.client,peer.sessionId,mode,resumed),
-        model:profile.model??peer.model,
-        effort:profile.effort??peer.effort,
-        tools:new Map(),
-        toolStates:new Map(),
-        completedTools:0,
-        pendingPermissions:new Map(),
-      };
-      this.sessions.set(peer.id,session);
-      this.wireSession(session);
-      return this.registrationFor(session);
-    }catch(error){
-      spawned.client.close();
-      throw error;
-    }
+    },guard);
   }
 
   async deliver(peer:Peer,endpoint:Endpoint,message:DeliveryMessage,sender:Peer):Promise<DeliveryResult>{

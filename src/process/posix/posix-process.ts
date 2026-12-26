@@ -68,15 +68,46 @@ interface PosixReader {
 const reader:PosixReader={platform:process.platform,ps:execute,stat:linuxStat,image:linuxImage};
 const missing=(error:unknown)=>['ENOENT','ESRCH'].includes((error as NodeJS.ErrnoException).code??'');
 const ended=(row:ProcessIdentity)=>['Z','X'].includes(row.state??'');
+const commandTimedOut=(error:unknown)=>{
+  const value=error as {killed?:boolean;signal?:unknown;code?:string|number};
+  return value.killed===true||value.code==='ETIMEDOUT';
+};
+export function psPidsOutOfRange(stderr:string|undefined,pids:readonly number[]):number[]{
+  if(!stderr)return[];
+  const requested=new Set(pids),invalid=new Set<number>();
+  for(const match of stderr.matchAll(/process id too large:\s*(\d+)/gi)){
+    const pid=Number(match[1]);
+    if(requested.has(pid))invalid.add(pid);
+  }
+  return[...invalid];
+}
 export async function readPosixAncestry(pid:number,depth:number,deadline:number,io:PosixReader=reader):Promise<ProcessAncestry>{
   const ancestors:ProcessIdentity[]=[],seen=new Set<number>();let current=pid,complete=false,reason='depth';
   const readPs=async(pids:number[],fields=PS_IDENTITY_FIELDS):Promise<Map<number,ProcessIdentity>>=>{
-    let stdout:string;
-    try{({stdout}=await io.ps(io.platform==='darwin'?'/bin/ps':'ps',['-ww','-o',fields,'-p',pids.join(',')],{timeout:remainingTime(deadline,2000),env:psEnvironment(io.platform),maxBuffer:16*1024*1024}));}
-    catch(error){const value=error as {code?:number;stdout?:string};if(value.code===1&&!value.stdout?.trim())return new Map();throw error;}
-    const rows=stdout.split('\n').flatMap(line=>{const row=parsePsProcess(line);return row?[row]:[];});
-    if(stdout.trim()&&!rows.length)throw new BridgeError('process_identity_unknown','系统进程快照无法解析。');
-    return new Map(rows.map(row=>[row.pid,row]));
+    let pending=[...pids];
+    while(pending.length){
+      let stdout:string;
+      try{({stdout}=await io.ps(io.platform==='darwin'?'/bin/ps':'ps',['-ww','-o',fields,'-p',pending.join(',')],{timeout:remainingTime(deadline,2000),env:psEnvironment(io.platform),maxBuffer:16*1024*1024}));}
+      catch(error){
+        if(commandTimedOut(error))throw new BridgeError('timeout','读取系统进程快照超时。');
+        const value=error as {code?:number;stdout?:string;stderr?:string};
+        if(io.platform==='darwin'){
+          const invalid=psPidsOutOfRange(value.stderr,pending);
+          if(invalid.length){
+            const dropped=new Set(invalid);
+            pending=pending.filter(candidate=>!dropped.has(candidate));
+            if(!pending.length)return new Map();
+            continue;
+          }
+        }
+        if(value.code===1&&!value.stdout?.trim())return new Map();
+        throw error;
+      }
+      const rows=stdout.split('\n').flatMap(line=>{const row=parsePsProcess(line);return row?[row]:[];});
+      if(stdout.trim()&&!rows.length)throw new BridgeError('process_identity_unknown','系统进程快照无法解析。');
+      return new Map(rows.map(row=>[row.pid,row]));
+    }
+    return new Map();
   };
   while(current>0&&ancestors.length<depth){
     remainingTime(deadline,2000);
@@ -103,7 +134,12 @@ export async function readPosixAncestry(pid:number,depth:number,deadline:number,
     const pids=renamed.map(value=>value.pid),kernel=await readPs(pids,PS_IDENTITY_FIELDS.replace('comm=','ucomm='));
     let stdout:string;
     try{({stdout}=await io.ps('/usr/sbin/lsof',['-nP','-a','-p',pids.join(','),'-d','txt','-F0pftn'],{timeout:remainingTime(deadline,2000),env:psEnvironment('darwin'),maxBuffer:1024*1024}));}
-    catch(error){const value=error as {code?:number;stdout?:string;signal?:unknown;killed?:boolean};if(value.code!==1||value.signal||value.killed)throw error;stdout=value.stdout??'';}
+    catch(error){
+      if(commandTimedOut(error))throw new BridgeError('timeout','读取 macOS 进程映像超时。');
+      const value=error as {code?:number;stdout?:string;signal?:unknown;killed?:boolean};
+      if(value.code!==1||value.signal||value.killed)throw error;
+      stdout=value.stdout??'';
+    }
     const images=new Map<number,Set<string>>();
     for(const file of parseLsofFields(stdout))if(file.fd==='txt'&&file.type==='REG'&&file.name&&path.posix.isAbsolute(file.name)&&path.posix.basename(file.name)===kernel.get(file.pid)?.name){
       const candidates=images.get(file.pid)??new Set<string>();candidates.add(file.name);images.set(file.pid,candidates);

@@ -9,7 +9,7 @@ import type { RpcClient } from '../../ipc/rpc.js';
 import {CodexServiceTierError,nativeServiceTier,observedServiceTier} from './codex-service-tier.js';
 import type {TakeoverModelSettings,TakeoverPermission} from '../takeover-permission.js';
 import { timeCodexRestart } from './codex-restart-timing.js';
-import {currentRollout,matchesRolloutSeam,parseCodexRolloutRecord,readRolloutSeam,rolloutMetadata,rolloutReads,rolloutRecordPrefix,RolloutFrames,ROLLOUT_HEADER_BYTES,sameRollout,sameRolloutVersion,scanRollout,settleRollout,type RolloutFrame,type RolloutSeam} from './codex-rollout.js';
+import {currentRollout,currentZstdRollout,isZstdRolloutPath,matchesRolloutSeam,openRolloutSync,parseCodexRolloutRecord,readRolloutSeam,rolloutMetadata,rolloutReads,rolloutRecordPrefix,RolloutFrames,ROLLOUT_HEADER_BYTES,sameRollout,sameRolloutVersion,scanRollout,scanZstdRollout,settleRollout,type RolloutFrame,type RolloutSeam} from './codex-rollout.js';
 
 export interface SessionPolicy {
   source:'persisted'|'conservative';sandbox:unknown;approval:unknown;reviewer:unknown;
@@ -68,10 +68,11 @@ export function readSessionProfile(file:unknown,sessionId:string,options:ReadPro
 async function readSessionProfileInner(file:unknown,sessionId:string,options:ReadProfileOptions):Promise<SessionProfile>{
   checkProfileRead(options);
   if(typeof file!=='string'||!file)return{...emptyProfile(sessionId),complete:false,readFailure:'missing'};
-  const key=JSON.stringify([file,sessionId,!!options.trackWork,!!options.abandonedTail]);
-  let fd:number|undefined,stat:BigIntStats;
-  try{fd=openSync(file,'r');stat=fstatSync(fd,{bigint:true});}
-  catch(error){if(fd!==undefined)closeSync(fd);return{...emptyProfile(sessionId),file,complete:false,readFailure:(error as NodeJS.ErrnoException).code==='ENOENT'?'missing':'unavailable'};}
+  const rawFile=file;
+  const key=JSON.stringify([rawFile,sessionId,!!options.trackWork,!!options.abandonedTail]);
+  let resolvedFile=rawFile,fd:number|undefined,stat:BigIntStats;
+  try{({file:resolvedFile,fd}=openRolloutSync(rawFile,true));stat=fstatSync(fd,{bigint:true});}
+  catch(error){if(fd!==undefined)closeSync(fd);return{...emptyProfile(sessionId),file:rawFile,complete:false,readFailure:(error as NodeJS.ErrnoException).code==='ENOENT'?'missing':'unavailable'};}
 
   const shared=!options.signal&&!options.guard&&options.deadline===undefined,pending=shared?pendingProfiles.get(key):undefined;
   if(pending){
@@ -79,9 +80,9 @@ async function readSessionProfileInner(file:unknown,sessionId:string,options:Rea
     if(sameRolloutVersion(pending.stat,stat))return structuredClone(await pending.work);
 
     await pending.work;
-    return readSessionProfileInner(file,sessionId,options);
+    return readSessionProfileInner(resolvedFile,sessionId,options);
   }
-  const work=readProfile(file,sessionId,key,fd,stat,options).finally(()=>{if(shared)pendingProfiles.delete(key);});
+  const work=readProfile(resolvedFile,sessionId,key,fd,stat,options).finally(()=>{if(shared)pendingProfiles.delete(key);});
   if(shared)pendingProfiles.set(key,{stat,work});
   const profile=await work;checkProfileRead(options);return structuredClone(profile);
 }
@@ -105,10 +106,11 @@ async function readProfile(file:string,sessionId:string,key:string,fd:number,sta
       currentRollout(file,stat);return previous.invalid?{...empty(),file,complete:previous.profile.complete}:previous.profile;
     }
 
-    const append=!abandonedTail&&previous&&sameRollout(previous.stat,stat)&&stat.size>previous.stat.size&&await matchesRolloutSeam(read,previous.seam);
+    const compressed=isZstdRolloutPath(file);
+    const append=!compressed&&!abandonedTail&&previous&&sameRollout(previous.stat,stat)&&stat.size>previous.stat.size&&await matchesRolloutSeam(read,previous.seam);
     const cache=append?structuredClone(previous.profile):{...empty(),file};
     let frames=append?previous.frames.clone():new RolloutFrames(0);
-    const seam=await readRolloutSeam(read,size);
+    const seam=compressed?{end:0,bytes:Buffer.alloc(0)}:await readRolloutSeam(read,size);
     let invalid=append?previous.invalid:false;
     const accept=(row:Record<string,any>|null|undefined,length:number)=>{
       if(row===undefined)return;
@@ -210,6 +212,16 @@ async function readProfile(file:string,sessionId:string,key:string,fd:number,sta
       }
       if(!cache.verified&&invalid)return false as const;
     };
+    if(compressed){
+      await scanZstdRollout(file,stat,read,frames,settle,()=>check());
+      if(frames.partial)frames.finish(settle);
+      currentZstdRollout(file,stat);
+      check(true);
+      cache.complete=cache.verified&&!invalid;
+      if(caches.get(key)===previous){caches.delete(key);caches.set(key,{profile:cache,stat,invalid,frames,seam});while(caches.size>24)caches.delete(caches.keys().next().value!);}
+      if(invalid)return{...empty(),file,complete:cache.complete};
+      return cache;
+    }
     if(!cache.verified&&frames.offset<Math.min(size,ROLLOUT_HEADER_BYTES+1))await scanRollout(read,frames,Math.min(size,ROLLOUT_HEADER_BYTES+1),settle,options.deadline);
     check();
     if(!cache.verified&&frames.offset===ROLLOUT_HEADER_BYTES+1){
@@ -254,8 +266,19 @@ function takeoverContextChanged(applied:NonNullable<SessionProfile['appliedTakeo
 export function sessionFile(home:string,sessionId:string):string|undefined{
   if(!home||!path.isAbsolute(home))return;
   if(!/^[a-zA-Z0-9_-]+$/.test(sessionId))throw new BridgeError('session_invalid','会话 ID 不能包含路径或通配符。');
-  const files=[...new Set(['sessions/**/rollout-*-'+sessionId+'.jsonl','sessions/'+sessionId+'.jsonl','archived_sessions/**/rollout-*-'+sessionId+'.jsonl'].flatMap(pattern=>globSync(pattern,{cwd:home}).map(file=>path.resolve(home,file))))];
-  if(files.length>1)throw new BridgeError('session_ambiguous','原配置目录存在多个同 ID 历史文件，请核对后再托管。');
+  const files=[...new Set([
+    'sessions/**/rollout-*-'+sessionId+'.jsonl',
+    'sessions/**/rollout-*-'+sessionId+'.jsonl.zst',
+    'sessions/'+sessionId+'.jsonl',
+    'sessions/'+sessionId+'.jsonl.zst',
+    'archived_sessions/**/rollout-*-'+sessionId+'.jsonl',
+    'archived_sessions/**/rollout-*-'+sessionId+'.jsonl.zst',
+  ].flatMap(pattern=>globSync(pattern,{cwd:home}).map(file=>path.resolve(home,file))))];
+  if(files.length>1){
+    const preferred=files.filter(file=>!isZstdRolloutPath(file));
+    if(preferred.length===1)return preferred[0];
+    throw new BridgeError('session_ambiguous','原配置目录存在多个同 ID 历史文件，请核对后再托管。');
+  }
   return files[0];
 }
 

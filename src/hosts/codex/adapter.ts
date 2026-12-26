@@ -232,7 +232,7 @@ export function threadRegistration(thread:CodexThread,endpoint:string,profile:Co
 }
 
 export function codexSubagentLaunchArgs(config:Pick<BridgeConfig,'codexSubagents'>):string[]{
-  return config.codexSubagents==='host'?[]:['-c','features.multi_agent=true','-c','features.multi_agent_v2=true'];
+  return config.codexSubagents==='host'?[]:['--enable','multi_agent_v2'];
 }
 
 export class CodexAdapter extends EventEmitter {

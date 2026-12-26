@@ -76,12 +76,12 @@ test('Orchestrator 配置项解析与双槽位推荐模型默认值正确生效'
   assert.equal(defaults.codexSubagents, 'enabled');
   const planProfile = profileDefaults(defaultHome, defaults, 'codex', {}, 'plan');
   const execProfile = profileDefaults(defaultHome, defaults, 'codex', {}, 'execute');
-  assert.equal(planProfile.model, 'gpt-6.2-astra');
+  assert.equal(planProfile.model, 'gpt-6.3-astra');
   assert.equal(planProfile.effort, 'xhigh');
   assert.equal(execProfile.model, 'gpt-6.2-sol');
   assert.equal(execProfile.effort, 'xhigh');
 
-  assert.deepEqual(codexSubagentLaunchArgs(defaults), ['-c', 'features.multi_agent=true', '-c', 'features.multi_agent_v2=true']);
+  assert.deepEqual(codexSubagentLaunchArgs(defaults), ['--enable', 'multi_agent_v2']);
   assert.deepEqual(codexSubagentLaunchArgs(loaded), []);
   assert.equal(CONSULT_PARTNER_TOOL.annotations.readOnlyHint, true);
   assert.doesNotMatch(JSON.stringify(CONSULT_PARTNER_TOOL), /\p{Script=Han}/u);
@@ -140,8 +140,8 @@ test('dual 模式完整 Orchestrator 生命周期：双槽位异构模型、只�
   const planCodex = f.store.peer(planPair.codex);
   assert.equal(planCodex.orchestratorRole, 'plan');
   assert.equal(f.codex.createdReadOnly.get(planCodex.id), true);
-  assert.equal(f.broker.profiles.intent(planCodex)?.requested.model, 'gpt-6.2-astra');
-  assert.equal(planCodex.model, 'gpt-6.2-astra');
+  assert.equal(f.broker.profiles.intent(planCodex)?.requested.model, 'gpt-6.3-astra');
+  assert.equal(planCodex.model, 'gpt-6.3-astra');
   assert.equal(planCodex.effort, 'xhigh');
 
   // Verify Codex receives agy_phase='plan' and read-only guidance

@@ -213,13 +213,38 @@ export function isCodexProcess(proc:{name:string;image?:string}):boolean{
   return candidates.some(name=>/^codex(?:-(?:x86_64|aarch64|arm64|amd64)-[a-z0-9_-]+)?(?:\.exe)?$/i.test(name));
 }
 
-export async function agyProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false):Promise<{pid:number;procStart:string;acp:boolean;gui?:boolean;cwd?:string}>{
+const agyOptionsWithValues=new Set(['--add-dir','--agent','--conversation','-r','--resume','--effort','--hub-port','-i','--prompt-interactive','--input-format','--json-schema','--log-file','--mode','--model','--output-format','-p','--print','--print-timeout','--prompt','--project','--settings']);
+export function classifyAgyCliArgs(args:readonly string[]):{acp:boolean;sharedServer:boolean}{
+  let subcommand:string|undefined;
+  for(let i=1;i<args.length;i++){
+    const arg=args[i]!;
+    if(arg==='--')break;
+    if(arg.startsWith('-')){
+      if(agyOptionsWithValues.has(arg))i++;
+      continue;
+    }
+    subcommand=arg;
+    break;
+  }
+  const acp=subcommand==='acp'||args.includes('--worker');
+  const hasHubFlag=args.some((arg,i)=>{
+    if(arg==='--')return false;
+    const sep=args.indexOf('--');
+    if(sep!==-1&&i>sep)return false;
+    return arg==='--hub';
+  });
+  const sharedServer=!acp&&(subcommand==='server'||subcommand==='remote-control'||hasHubFlag);
+  return{acp,sharedServer};
+}
+
+export async function agyProcessIdentity(timeout=10000,originPid=process.ppid,windowsRead=readWindowsHookIdentity,skipOrigin=false):Promise<{pid:number;procStart:string;acp:boolean;gui?:boolean;sharedServer?:boolean;cwd?:string}>{
   const deadline=performance.now()+timeout;
   if(process.platform==='win32'){
     const found=await windowsRead(originPid,undefined,'agy',remainingTime(deadline,timeout),skipOrigin);
     const kind=classifyAgyProcess({name:processBasename(found.launchImage||found.image),image:found.image,commandLine:found.commandLine},process.env);
     if(kind==='gui')return{pid:found.pid,procStart:found.procStart,acp:false,gui:true};
-    const args=windowsArguments(found.commandLine);return{pid:found.pid,procStart:found.procStart,acp:args.includes('acp')};
+    const {acp,sharedServer}=classifyAgyCliArgs(windowsArguments(found.commandLine));
+    return{pid:found.pid,procStart:found.procStart,acp,...(sharedServer?{sharedServer:true}:{})};
   }
   const ancestors=(await processAncestors(originPid,skipOrigin?11:10,remainingTime(deadline,timeout))).slice(skipOrigin?1:0);
   let found:ProcessIdentity|undefined,kind:'cli'|'gui'|undefined;
@@ -236,10 +261,10 @@ export async function agyProcessIdentity(timeout=10000,originPid=process.ppid,wi
   }
   if(!found||!kind)throw new BridgeError('agy_process_missing','无法确认是哪个 AGY 进程发起了这次调用。');
   if(kind==='gui')return{pid:found.pid,procStart:found.startedAt,acp:false,gui:true};
-  let acp=false;
-  try{const args=await codexArguments(found,remainingTime(deadline,timeout));acp=args.includes('acp');}catch{}
-  const cwd=await processCwd(found,remainingTime(deadline,1500)).catch(()=>undefined);
-  return{pid:found.pid,procStart:found.startedAt,acp,...(cwd?{cwd}:{})};
+  let acp=false,sharedServer=false;
+  try{({acp,sharedServer}=classifyAgyCliArgs(await codexArguments(found,remainingTime(deadline,timeout))));}catch{}
+  const cwd=sharedServer?undefined:await processCwd(found,remainingTime(deadline,1500)).catch(()=>undefined);
+  return{pid:found.pid,procStart:found.startedAt,acp,...(sharedServer?{sharedServer:true}:{}),...(cwd?{cwd}:{})};
 }
 
 export function matchesProcess(record: { procStart?: string; procStartFt?: string }, process: ProcessIdentity): boolean {

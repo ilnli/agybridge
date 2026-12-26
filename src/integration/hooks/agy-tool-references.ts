@@ -20,7 +20,7 @@ export function hasBareNxref(text:string):boolean{
 
 // The AGY host accepts a replacement argument object only when an argument changed.
 export function agyToolReferenceDecision(name:unknown,args:Record<string,unknown>|undefined,expand:((text:string)=>string)|string){
-  const field=name==='invoke_subagent'?'Prompt':name==='send_message'?'Message':name==='run_workflow'?'Args':undefined;
+  const field=name==='invoke_subagent'?'Prompt':name==='send_message'?'Message':name==='run_workflow'?'Args':name==='swarm'?'brief':undefined;
   if(!field||!args)return {decision:'allow'};
   let changed=false,expandedBytes=0;
   const visit=(item:unknown):unknown=>{

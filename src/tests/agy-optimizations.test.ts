@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {mkdirSync,writeFileSync} from 'node:fs';
+import path from 'node:path';
 import {AcpClient} from '../hosts/agy/acp-client.js';
 import {AGY_ACP_EAGER_MCP_SERVERS,agyAcpSessionMeta,AgyAdapter} from '../hosts/agy/adapter.js';
+import {AGY_CONTEXT_TARGET,agyContextAllowsCompaction,agyContextPreferences} from '../hosts/agy/context-policy.js';
 import {parseAgyAuthStatus} from '../app/commands/doctor.js';
 import {DEFAULT_CONFIG} from '../config/defaults.js';
 import type {Endpoint,Peer} from '../types.js';
@@ -162,4 +165,21 @@ test('BrokerHealthCoordinator 通过 agyDeliveryTurn 感知 agy-acp 实质性进
 
   turn={kind:'working',at:now-700_000};
   assert.equal((f.broker as any).runtimeHealth.staleDeliveryFact(f.store.peer(f.x.id))?.id,queued.id);
+});
+
+test('agyContextPreferences 与 agyContextAllowsCompaction 识别窗口与压缩覆盖阈值',t=>{
+  const home=temporary(t),settingsDir=path.join(home,'.gemini','antigravity-cli'),settingsFile=path.join(settingsDir,'settings.json');
+  mkdirSync(settingsDir,{recursive:true});
+  const prefs=agyContextPreferences({HOME:home,USERPROFILE:home,AGY_CLI_AUTO_COMPACT_OVERRIDE:'600k'});
+  assert.equal(prefs.settingsFile,settingsFile);
+  assert.equal(prefs.override,'600k');
+  assert.equal(agyContextAllowsCompaction(prefs,AGY_CONTEXT_TARGET),true);
+  assert.equal(agyContextAllowsCompaction(prefs,AGY_CONTEXT_TARGET-1),false);
+  assert.equal(agyContextAllowsCompaction({...prefs,override:'400k'},900_000),false);
+  assert.equal(agyContextAllowsCompaction({...prefs,override:'50%'},900_000),false);
+  assert.equal(agyContextAllowsCompaction({...prefs,override:'80%'},900_000),true);
+  writeFileSync(settingsFile,JSON.stringify({contextWindow:'256k'}),'utf8');
+  assert.equal(agyContextAllowsCompaction(prefs,900_000),false);
+  writeFileSync(settingsFile,JSON.stringify({contextWindow:'900K'}),'utf8');
+  assert.equal(agyContextAllowsCompaction(prefs,900_000),true);
 });

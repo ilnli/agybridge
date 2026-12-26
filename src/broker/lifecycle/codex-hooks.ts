@@ -7,7 +7,7 @@ import type {BridgeConfig,Endpoint,Peer} from '../../types.js';
 import {sameDirectory} from '../../shared/files.js';
 import {BridgeError,describeError} from '../../shared/errors.js';
 import {managedRuntimes} from '../../hosts/managed-runtimes.js';
-import {codexHookRefreshRecords,completeCodexHookRefresh,codexHookInstallPending,type CodexHookRefreshRecord} from '../../hosts/codex/codex-hook-refresh.js';
+import {CodexHookRefreshReader,completeCodexHookRefresh,codexHookInstallPending,type CodexHookRefreshRecord} from '../../hosts/codex/codex-hook-refresh.js';
 import {codexRuntimeEndpoint,codexRuntimeRoute,type CodexRuntimeRoute} from '../../hosts/codex/codex-lineage.js';
 import {codexOpenRestartEligible} from '../../hosts/codex/codex-open.js';
 import {configHookTrustMessage,codexResumeCommand,hookRefreshMessage,hookRefreshRetryLimitMessage,hookRefreshUnavailableMessage,staleUserWindowsMessage,unpairCommand,userWindowReloadText,type HookRefreshState,type HookRefreshWorkBlocker} from '../../hosts/codex/codex-hook-text.js';
@@ -55,6 +55,7 @@ const validAttempt=(value:unknown):value is Attempt=>{
 
 export class CodexHooks {
   private records:CodexHookRefreshRecord[]=[];
+  private refreshReader=new CodexHookRefreshReader();
   private attempts:Map<string,Attempt>;
   private observed=new Map<string,string>();
   private checking?:Promise<void>;
@@ -179,7 +180,7 @@ export class CodexHooks {
     }
     if(changed)this.saveAttempts();
     this.recordErrors=[];
-    this.records=codexHookRefreshRecords(this.home,file=>{this.recordErrors.push(file);}).filter(record=>{
+    this.records=this.refreshReader.read(this.home,file=>{this.recordErrors.push(file);}).filter(record=>{
       if(record.value.runtimes.some(mark=>[...this.attempts.values()].some(attempt=>attempt.held&&attempt.source.runtimeId===mark.id)||(!mark.peerId||!!this.store.getPeer(mark.peerId)&&(!mark.sessionId||this.store.peer(mark.peerId).sessionId===mark.sessionId))&&runtimes.some(runtime=>runtime.id===mark.id&&runtime.endpoint===mark.endpoint&&runtime.configHome&&sameDirectory(runtime.configHome,record.value.configHome))))return true;
       completeCodexHookRefresh(record);return false;
     });
